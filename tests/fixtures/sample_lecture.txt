@@ -1,0 +1,16 @@
+[00:00:05] Welcome everyone to Lecture 4 on Supervised Learning and Gradient Descent. Aaj hum linear regression, cost functions, aur optimization ke core concepts detail mein cover karenge.
+
+[00:00:35] Sabse pehle definition note kijiye: Supervised Learning is a machine learning paradigm where the model learns a mapping f(x) -> y from labeled training pairs (x_i, y_i) for i = 1 to m, where m is the number of training examples.
+
+[00:01:10] Let's compare Batch Gradient Descent versus Stochastic Gradient Descent (SGD). In Batch Gradient Descent, every parameter update computes the gradient over all m training examples, giving smooth convergence at O(m * d) cost per step. In SGD, each update uses only 1 random training example, making steps noisy but much faster at O(d) per step, which helps escape shallow local minima.
+
+[00:02:05] Yeh formula exam ke liye bahut important hai, please star mark kijiye: For Mean Squared Error (MSE) cost function J(theta) = (1 / (2m)) * sum_{i=1}^m (h_theta(x^(i)) - y^(i))^2, the gradient descent update rule is theta_j := theta_j - alpha * (1 / m) * sum_{i=1}^m (h_theta(x^(i)) - y^(i)) * x_j^(i), where alpha is the learning rate.
+
+[00:03:00] Historical note: The method of least squares was first published by Adrien-Marie Legendre in 1805, and Carl Friedrich Gauss published related foundations in 1809.
+
+[00:03:35] Now let's check step-by-step how to choose the learning rate alpha:
+Step 1: Start with a small baseline such as alpha = 0.01 or 0.001.
+Step 2: Plot J(theta) versus iteration number. If J(theta) increases or oscillates wildly, alpha is too large and causes divergence.
+Step 3: If J(theta) decreases extremely slowly, increase alpha by roughly 3x (for example 0.001 -> 0.003 -> 0.01).
+
+[00:04:30] Important point to remember: Feature scaling (standardization z = (x - mu) / sigma) makes gradient descent converge significantly faster because elongated contour ellipses become nearly spherical.
