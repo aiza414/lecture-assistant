@@ -1,0 +1,569 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
+import {
+  FileText,
+  HardDrive,
+  Link2,
+  Loader2,
+  Sparkles,
+  Upload,
+} from "lucide-react";
+import {
+  CreateLectureJobInputSchema,
+  type DifficultyFilter,
+  type InputType,
+  type LanguageHint,
+  type ScriptPreference,
+} from "@lecture-assistant/shared";
+import { SupabaseNotice } from "@/components/SupabaseNotice";
+import { compressMediaToAudioOnlyFile } from "@/lib/audioCompress";
+import { getSupabaseClient, isSupabaseConfigured, LECTURES_BUCKET } from "@/lib/supabase";
+
+type SourceTab = "url" | "upload" | "text" | "local_path";
+
+const MEDIA_EXTENSIONS = new Set([
+  ".mp3",
+  ".mp4",
+  ".m4a",
+  ".wav",
+  ".webm",
+  ".ogg",
+  ".flac",
+  ".aac",
+  ".mkv",
+  ".mov",
+  ".avi",
+]);
+
+function getExtension(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+}
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]+/g, "_");
+}
+
+export default function HomePage() {
+  const router = useRouter();
+  const configured = isSupabaseConfigured();
+
+  const [tab, setTab] = useState<SourceTab>("url");
+  const [title, setTitle] = useState("");
+  const [subject, setSubject] = useState("");
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [compressAudio, setCompressAudio] = useState(true);
+  const [rawText, setRawText] = useState("");
+  const [localPath, setLocalPath] = useState("");
+
+  const [language, setLanguage] = useState<LanguageHint>("mixed");
+  const [scriptPreference, setScriptPreference] = useState<ScriptPreference>("auto");
+  const [numQuestions, setNumQuestions] = useState(6);
+  const [difficulty, setDifficulty] = useState<DifficultyFilter>("mixed");
+  const [topic, setTopic] = useState("");
+
+  const [showContext, setShowContext] = useState(false);
+  const [technicalTerms, setTechnicalTerms] = useState("");
+  const [referenceUrl, setReferenceUrl] = useState("");
+  const [referenceText, setReferenceText] = useState("");
+  const [rightsConfirmed, setRightsConfirmed] = useState(true);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    if (!configured) {
+      setErrorMessage("Supabase is not configured. Check NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.");
+      return;
+    }
+
+    if ((tab === "url" || tab === "upload") && !rightsConfirmed) {
+      setErrorMessage("Please confirm you have permission or rights to process this lecture source.");
+      return;
+    }
+
+    const lectureId = crypto.randomUUID();
+    const resolvedTitle = title.trim() || (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, "") : "Untitled Lecture");
+    const parsedTerms = technicalTerms
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    let inputType: InputType = tab;
+    let storagePath: string | undefined;
+
+    setSubmitting(true);
+    try {
+      const supabase = getSupabaseClient();
+
+      if (tab === "url") {
+        if (!sourceUrl.trim()) {
+          throw new Error("Please enter a valid lecture URL.");
+        }
+      } else if (tab === "text") {
+        if (!rawText.trim()) {
+          throw new Error("Please paste lecture text or a transcript.");
+        }
+      } else if (tab === "local_path") {
+        if (!localPath.trim()) {
+          throw new Error("Please provide a file path on your worker machine.");
+        }
+      } else if (tab === "upload") {
+        if (!selectedFile) {
+          throw new Error("Please choose an audio, video, or document file to upload.");
+        }
+        const ext = getExtension(selectedFile.name);
+        const isMedia = MEDIA_EXTENSIONS.has(ext);
+        inputType = isMedia ? "upload" : "document";
+
+        let fileToUpload = selectedFile;
+        if (isMedia && compressAudio) {
+          setStatusMessage("Compressing audio in browser (16 kHz mono WAV)...");
+          try {
+            fileToUpload = await compressMediaToAudioOnlyFile(selectedFile);
+          } catch {
+            // Fall back to original file if browser cannot decode codec (e.g., certain MKV/AVI containers)
+            fileToUpload = selectedFile;
+          }
+        }
+
+        if (fileToUpload.size > 49 * 1024 * 1024) {
+          throw new Error(
+            `File is ${(fileToUpload.size / (1024 * 1024)).toFixed(1)} MB, which exceeds Supabase free-tier ~50 MB upload limit. Use the Local Worker Path tab instead.`
+          );
+        }
+
+        storagePath = `${lectureId}/${sanitizeFilename(fileToUpload.name)}`;
+        setStatusMessage("Uploading file to Supabase Storage...");
+        const { error: uploadErr } = await supabase.storage
+          .from(LECTURES_BUCKET)
+          .upload(storagePath, fileToUpload, { upsert: true });
+
+        if (uploadErr) {
+          throw new Error(`Storage upload failed: ${uploadErr.message}`);
+        }
+      }
+
+      const validated = CreateLectureJobInputSchema.parse({
+        input_type: inputType,
+        source_url: tab === "url" ? sourceUrl.trim() : undefined,
+        storage_path: storagePath,
+        local_path: tab === "local_path" ? localPath.trim() : undefined,
+        raw_text: tab === "text" ? rawText.trim() : undefined,
+        title: resolvedTitle,
+        subject: subject.trim(),
+        language,
+        script_preference: scriptPreference,
+        technical_terms: parsedTerms,
+        reference_url: referenceUrl.trim() || undefined,
+        reference_text: referenceText.trim() || undefined,
+        num_questions: numQuestions,
+        difficulty,
+        topic: topic.trim() || undefined,
+        rights_confirmed: rightsConfirmed,
+      });
+
+      setStatusMessage("Creating lecture & queueing worker job...");
+      const { error: lectureErr } = await supabase.from("lectures").insert({
+        id: lectureId,
+        title: validated.title,
+        subject: validated.subject,
+        language: validated.language,
+        script_preference: validated.script_preference,
+        input_type: validated.input_type,
+        source_url: validated.source_url ?? null,
+        storage_path: validated.storage_path ?? null,
+        local_path: validated.local_path ?? null,
+        raw_text: validated.raw_text ?? null,
+        technical_terms: validated.technical_terms,
+        reference_url: validated.reference_url ?? null,
+        reference_text: validated.reference_text ?? null,
+      });
+
+      if (lectureErr) {
+        throw new Error(`Failed saving lecture: ${lectureErr.message}`);
+      }
+
+      const { error: jobErr } = await supabase.from("jobs").insert({
+        lecture_id: lectureId,
+        status: "queued",
+        current_step: "queued",
+        progress_pct: 0,
+        options: {
+          num_questions: validated.num_questions,
+          difficulty: validated.difficulty,
+          topic: validated.topic ?? null,
+        },
+      });
+
+      if (jobErr) {
+        throw new Error(`Failed queueing job: ${jobErr.message}`);
+      }
+
+      router.push(`/lectures/${lectureId}`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      setSubmitting(false);
+      setStatusMessage(null);
+    }
+  }
+
+  const tabButton = (id: SourceTab, label: string, Icon: typeof Link2) => {
+    const active = tab === id;
+    return (
+      <button
+        type="button"
+        onClick={() => setTab(id)}
+        className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-medium transition ${
+          active
+            ? "border-blue-600 bg-blue-50 text-blue-700 shadow-sm"
+            : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+        }`}
+      >
+        <Icon className="h-4 w-4" />
+        <span>{label}</span>
+      </button>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-3xl space-y-6">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
+            Create Lecture Study Pack
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Turn a lecture URL, recording, or document into structured Markdown notes, a glossary, and a gradable quiz.
+          </p>
+        </div>
+        <Link
+          href="/library"
+          className="text-sm font-medium text-blue-600 hover:text-blue-700 hover:underline"
+        >
+          Browse Library &rarr;
+        </Link>
+      </div>
+
+      {!configured && <SupabaseNotice />}
+
+      <form
+        onSubmit={handleSubmit}
+        className="space-y-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
+      >
+        <div>
+          <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-500">
+            1. Lecture Source
+          </label>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {tabButton("url", "Lecture URL", Link2)}
+            {tabButton("upload", "Upload File", Upload)}
+            {tabButton("text", "Paste Text", FileText)}
+            {tabButton("local_path", "Local Path", HardDrive)}
+          </div>
+        </div>
+
+        {tab === "url" && (
+          <div className="space-y-1.5">
+            <label htmlFor="source-url" className="block text-sm font-medium text-slate-800">
+              Lecture Video, Audio, or Article URL
+            </label>
+            <input
+              id="source-url"
+              type="url"
+              required
+              placeholder="https://www.youtube.com/watch?v=... or https://example.com/lecture.mp3"
+              value={sourceUrl}
+              onChange={(e) => setSourceUrl(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
+            <p className="text-xs text-slate-500">
+              Supports YouTube lectures, direct media URLs (.mp3, .m4a, .mp4, .wav), and web lecture notes/articles.
+            </p>
+          </div>
+        )}
+
+        {tab === "upload" && (
+          <div className="space-y-3">
+            <label htmlFor="file-upload" className="block text-sm font-medium text-slate-800">
+              Audio, Video, or Document (PDF / DOCX / PPTX / TXT / MD)
+            </label>
+            <input
+              id="file-upload"
+              type="file"
+              accept=".mp3,.mp4,.m4a,.wav,.webm,.ogg,.flac,.aac,.mkv,.mov,.avi,.pdf,.docx,.pptx,.txt,.md"
+              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+              className="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-sm text-slate-700 file:mr-4 file:rounded-md file:border-0 file:bg-blue-600 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-blue-700"
+            />
+            {selectedFile && (
+              <p className="text-xs text-slate-600">
+                Selected: <span className="font-medium">{selectedFile.name}</span> (
+                {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB)
+              </p>
+            )}
+            <label className="flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={compressAudio}
+                onChange={(e) => setCompressAudio(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <span>
+                Compress audio/video to 16 kHz mono WAV in browser before upload (keeps uploads under Supabase 50 MB limit)
+              </span>
+            </label>
+          </div>
+        )}
+
+        {tab === "text" && (
+          <div className="space-y-1.5">
+            <label htmlFor="raw-text" className="block text-sm font-medium text-slate-800">
+              Paste Transcript or Lecture Notes
+            </label>
+            <textarea
+              id="raw-text"
+              rows={7}
+              required
+              placeholder="Paste raw transcript or Hinglish/English lecture text here..."
+              value={rawText}
+              onChange={(e) => setRawText(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
+          </div>
+        )}
+
+        {tab === "local_path" && (
+          <div className="space-y-1.5">
+            <label htmlFor="local-path" className="block text-sm font-medium text-slate-800">
+              File Path on Local Worker Machine
+            </label>
+            <input
+              id="local-path"
+              type="text"
+              required
+              placeholder="C:\Users\HC\Downloads\lecture.mp4 or ./samples/Recording.m4a"
+              value={localPath}
+              onChange={(e) => setLocalPath(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
+            <p className="text-xs text-slate-500">
+              Ideal for multi-hour recordings larger than 50 MB when running <code className="rounded bg-slate-100 px-1">npm run worker</code> locally.
+            </p>
+          </div>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="lecture-title" className="mb-1 block text-sm font-medium text-slate-800">
+              Lecture Title
+            </label>
+            <input
+              id="lecture-title"
+              type="text"
+              placeholder="e.g., States of Matter & Phase Transitions"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
+          </div>
+          <div>
+            <label htmlFor="lecture-subject" className="mb-1 block text-sm font-medium text-slate-800">
+              Subject / Course
+            </label>
+            <input
+              id="lecture-subject"
+              type="text"
+              placeholder="e.g., Chemistry, Linear Algebra, OS"
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
+          </div>
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-4">
+          <div>
+            <label htmlFor="language" className="mb-1 block text-xs font-medium text-slate-700">
+              Language
+            </label>
+            <select
+              id="language"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as LanguageHint)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+            >
+              <option value="mixed">Mixed (Hinglish)</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="script" className="mb-1 block text-xs font-medium text-slate-700">
+              Script Preference
+            </label>
+            <select
+              id="script"
+              value={scriptPreference}
+              onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+            >
+              <option value="auto">Auto</option>
+              <option value="roman">Roman (Latin)</option>
+              <option value="devanagari">Devanagari</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="num-questions" className="mb-1 block text-xs font-medium text-slate-700">
+              Quiz Questions
+            </label>
+            <input
+              id="num-questions"
+              type="number"
+              min={1}
+              max={20}
+              value={numQuestions}
+              onChange={(e) => setNumQuestions(Math.max(1, Math.min(20, Number(e.target.value) || 6)))}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label htmlFor="difficulty" className="mb-1 block text-xs font-medium text-slate-700">
+              Quiz Difficulty
+            </label>
+            <select
+              id="difficulty"
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value as DifficultyFilter)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+            >
+              <option value="mixed">Mixed</option>
+              <option value="easy">Easy</option>
+              <option value="medium">Medium</option>
+              <option value="hard">Hard</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+          <button
+            type="button"
+            onClick={() => setShowContext((prev) => !prev)}
+            className="flex w-full items-center justify-between text-left text-sm font-medium text-slate-800"
+          >
+            <span>Optional Context Adaptation & Topic Focus</span>
+            <span className="text-xs text-blue-600">{showContext ? "Hide" : "Show"}</span>
+          </button>
+
+          {showContext && (
+            <div className="mt-4 space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="technical-terms" className="mb-1 block text-xs font-medium text-slate-700">
+                    Technical Terms (comma-separated)
+                  </label>
+                  <input
+                    id="technical-terms"
+                    type="text"
+                    placeholder="eigenvalue, backpropagation, enthalpy"
+                    value={technicalTerms}
+                    onChange={(e) => setTechnicalTerms(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="topic-focus" className="mb-1 block text-xs font-medium text-slate-700">
+                    Quiz Topic Focus (optional)
+                  </label>
+                  <input
+                    id="topic-focus"
+                    type="text"
+                    placeholder="e.g., Latent Heat"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="ref-url" className="mb-1 block text-xs font-medium text-slate-700">
+                  Reference Syllabus / Slides URL (optional)
+                </label>
+                <input
+                  id="ref-url"
+                  type="url"
+                  placeholder="https://example.com/syllabus"
+                  value={referenceUrl}
+                  onChange={(e) => setReferenceUrl(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="ref-text" className="mb-1 block text-xs font-medium text-slate-700">
+                  Reference Notes / Key Vocabulary (optional)
+                </label>
+                <textarea
+                  id="ref-text"
+                  rows={3}
+                  placeholder="Paste syllabus outline, formula sheet, or terminology hints to improve transcription accuracy..."
+                  value={referenceText}
+                  onChange={(e) => setReferenceText(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {(tab === "url" || tab === "upload") && (
+          <label className="flex items-start gap-2.5 text-xs text-slate-600">
+            <input
+              type="checkbox"
+              checked={rightsConfirmed}
+              onChange={(e) => setRightsConfirmed(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+            />
+            <span>
+              I confirm this recording/URL is for personal study or I have permission to process it.
+            </span>
+          </label>
+        )}
+
+        {errorMessage && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+            {errorMessage}
+          </div>
+        )}
+
+        {statusMessage && (
+          <div className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>{statusMessage}</span>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-1">
+          <p className="text-xs text-slate-500">
+            Queued jobs are processed by your local worker (<code className="rounded bg-slate-100 px-1">npm run worker</code>).
+          </p>
+          <button
+            type="submit"
+            disabled={submitting || !configured}
+            className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            <span>{submitting ? "Submitting..." : "Generate Study Pack"}</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
