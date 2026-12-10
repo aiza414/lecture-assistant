@@ -1,32 +1,25 @@
 # Lecture Assistant — Project Status
 
 ## Done
-- **Milestone 1 (Complete)**:
-  - Removed legacy Python prototype (`lecture_assistant/`, `cli.py`, `test_key.py`, `requirements.txt`, `tests/test_pipeline_unit.py`, `tmp/`).
-  - Created pure Node.js + TypeScript npm workspaces monorepo (`shared/`, `worker/`, `web/`).
-  - Replaced `test_key.py` with `test-keys.mjs` (verified OpenRouter + Groq access).
-  - Implemented `shared` Zod schemas & deterministic helpers (`formatTimestamp`, `buildTableOfContents`, `normalizeChunkHeadings`, `gradeQuiz`).
-  - Implemented `worker` pipeline + CLI tested on `tests/fixtures/sample_lecture.txt` and `samples/Recording.m4a`.
-- **Milestone 2 (Complete)**:
-  - Context adaptation (`worker/src/contextAdapt.ts`): Pass 1 extracts term hints from title/subject/reference/slides; Pass 2 passes hints as Whisper prompt; Pass 3 performs windowed context correction keeping `original_text` and only modifying text when `confidence >= 0.8`.
-  - URL input & SSRF safety (`worker/src/urlSafety.ts`, `worker/src/inputRouter.ts`): blocks non-HTTP(S), localhost, private/metadata IPs, DNS-resolved private IPs, and re-checks redirects; stream-downloads direct media; extracts HTML articles via `cheerio` + `@mozilla/readability`; wraps `@distube/ytdl-core` behind `VideoExtractor` with clean upload fallback error on protected links.
-  - Document extraction (`worker/src/documents.ts`): PDF (`pdf-parse`), DOCX (`mammoth`), PPTX (`officeparser`), TXT/MD.
-  - Added Vitest suite (`tests/milestone2.test.ts`) covering SSRF, redirects, Readability, restricted video error, and low-confidence correction gating.
+- **Milestone 1 (Complete)**: Pure Node.js + TypeScript npm workspaces monorepo (`shared/`, `worker/`, `web/`), `test-keys.mjs`, ffmpeg silence-aware audio pipeline, Groq Whisper fallback, map-reduce notes + glossary, quiz, batched verification, tested on `samples/Recording.m4a` and `tests/fixtures/sample_lecture.txt`.
+- **Milestone 2 (Complete)**: Context adaptation (3-pass term hints, Whisper prompt, confidence-gated windowed correction), SSRF-safe URL router (direct media, HTML Readability/Cheerio, `@distube/ytdl-core` interface), and PDF/DOCX/PPTX document extraction.
+- **Milestone 3 (Complete)**:
+  - Created `supabase/schema.sql` with all tables (`lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events`, `lecture_checkpoints`), RLS enabled on every table, and storage RLS policies for private bucket `lectures`.
+  - Created `worker/src/supabaseCheckpoint.ts` (dual local + Supabase `lecture_checkpoints` adapter) and `worker/src/worker.ts` (polling loop, storage download, `local_path` support, job events, per-step/segment/chunk resume).
+  - Added `tests/milestone3.test.ts` verifying Supabase checkpoint persistence and recovery.
 
 ## Next
-1. **Milestone 3**: `supabase/schema.sql` with RLS + worker polling Supabase with per-step/segment/chunk checkpoints.
-2. **Milestone 4**: Next.js App Router Web UI (`web/`).
+1. **User Action**: Paste `supabase/schema.sql` into the Supabase SQL Editor and run it.
+2. **Milestone 4**: Build Next.js App Router Web UI (`web/`).
 3. **Milestone 5**: Vercel deployment config + `README.md`.
 
 ## Run Commands
 - `node test-keys.mjs`
 - `npm test`
 - `npm run typecheck`
+- `npm run worker`
 - `npm run cli -- --audio samples/Recording.m4a --title "States of Matter" --subject Science --language mixed`
-- `npm run cli -- --url https://example.com/article --title "Article Notes"`
-- `npm run cli -- --doc slides.pdf --title "Lecture Slides"`
 
 ## Decisions
-- **Pure Node.js/TypeScript**: `shared/` holds Zod schemas and deterministic markdown/quiz utilities consumed by both `worker/` and `web/`.
-- **SSRF protection**: Manual redirect loop validates every hop URL and resolved DNS IP against private/reserved CIDRs before connecting.
-- **Context correction threshold**: Corrections with confidence `< 0.8` never alter transcript text; `original_text` is always retained.
+- **Supabase checkpointing**: `lecture_checkpoints` stores every intermediate piece/chunk JSON in Supabase alongside local disk so failed jobs resume cleanly even across restarts.
+- **RLS policies**: `lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events` and private bucket `lectures` allow `anon` Web UI access with `NEXT_PUBLIC_SUPABASE_ANON_KEY`, while `lecture_checkpoints` is restricted to `service_role`.

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
   formatTimestamp,
@@ -229,7 +230,9 @@ export async function runAudioPipeline(
 
   onProgress?.(`[2/8] Probing media, extracting 16 kHz mono audio, and detecting speech regions...`);
   let prepared = await ckpt.loadJson<PreparedAudio>("prepared_audio.json");
-  if (prepared) {
+  const piecesExist =
+    prepared !== null && prepared.pieces.every((p) => fs.existsSync(p.path));
+  if (prepared && piecesExist) {
     onProgress?.(
       `Resumed ${prepared.pieces.length} speech piece(s) and ${prepared.silenceGaps.length} long silence gap(s).`
     );

@@ -1,0 +1,393 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import {
+  buildTableOfContents,
+  type DifficultyFilter,
+  type InputType,
+  type LanguageHint,
+  type ScriptPreference,
+} from "@lecture-assistant/shared";
+import { SUPPORTED_AUDIO_VIDEO_EXTENSIONS } from "./audio.js";
+import { loadSettings, type WorkerSettings } from "./config.js";
+import {
+  runAudioPipeline,
+  runDocumentPipeline,
+  runTextPipeline,
+  runUrlPipeline,
+  type PipelineOptions,
+  type PipelineOutput,
+} from "./pipeline.js";
+import { SupabaseCheckpointStore } from "./supabaseCheckpoint.js";
+
+export interface JobRow {
+  id: string;
+  lecture_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  current_step: string;
+  progress_pct: number;
+  options: Record<string, unknown> | null;
+  attempts: number;
+}
+
+export interface LectureRow {
+  id: string;
+  title: string;
+  subject: string;
+  language: LanguageHint;
+  script_preference: ScriptPreference;
+  input_type: InputType;
+  source_url: string | null;
+  storage_path: string | null;
+  local_path: string | null;
+  raw_text: string | null;
+  technical_terms: string[] | null;
+  reference_url: string | null;
+  reference_text: string | null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function inferStepProgress(message: string): { step: string; pct?: number } {
+  const stepMatch = message.match(/^\[(\d+)\/(\d+)\]\s*(.*)$/);
+  if (stepMatch) {
+    const cur = Number(stepMatch[1]);
+    const total = Number(stepMatch[2]);
+    const pct = Math.min(95, Math.max(5, Math.round((cur / total) * 90)));
+    return { step: stepMatch[3].slice(0, 120), pct };
+  }
+  return { step: message.slice(0, 120) };
+}
+
+async function recordJobEvent(
+  supabase: SupabaseClient,
+  jobId: string,
+  lectureId: string,
+  step: string,
+  message: string,
+  level: "info" | "notice" | "error" = "info"
+): Promise<void> {
+  await supabase.from("job_events").insert({
+    job_id: jobId,
+    lecture_id: lectureId,
+    step,
+    level,
+    message,
+  });
+}
+
+async function updateJobStatus(
+  supabase: SupabaseClient,
+  jobId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  await supabase
+    .from("jobs")
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq("id", jobId);
+}
+
+async function downloadFromStorage(
+  supabase: SupabaseClient,
+  bucket: string,
+  storagePath: string,
+  destDir: string
+): Promise<string> {
+  const { data, error } = await supabase.storage.from(bucket).download(storagePath);
+  if (error || !data) {
+    throw new Error(`Failed to download '${storagePath}' from Supabase bucket '${bucket}': ${error?.message}`);
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  const fileName = path.basename(storagePath) || "uploaded_file";
+  const destPath = path.join(destDir, fileName);
+  const arrayBuf = await data.arrayBuffer();
+  fs.writeFileSync(destPath, Buffer.from(arrayBuf));
+  return destPath;
+}
+
+function isMediaExtension(filePath: string): boolean {
+  return SUPPORTED_AUDIO_VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+export async function processJob(
+  supabase: SupabaseClient,
+  job: JobRow,
+  settings: WorkerSettings
+): Promise<PipelineOutput> {
+  const { data: lectureData, error: lectureErr } = await supabase
+    .from("lectures")
+    .select("*")
+    .eq("id", job.lecture_id)
+    .single();
+
+  if (lectureErr || !lectureData) {
+    throw new Error(`Lecture ${job.lecture_id} not found: ${lectureErr?.message}`);
+  }
+  const lecture = lectureData as LectureRow;
+  const jobOpts = (job.options ?? {}) as {
+    num_questions?: number;
+    difficulty?: DifficultyFilter;
+    topic?: string;
+  };
+
+  const runDir = path.join(settings.workDir, lecture.id);
+  const ckpt = new SupabaseCheckpointStore(supabase, lecture.id, runDir);
+
+  const pipelineOpts: PipelineOptions = {
+    runId: lecture.id,
+    title: lecture.title,
+    subject: lecture.subject,
+    language: lecture.language ?? "mixed",
+    scriptPreference: lecture.script_preference ?? "auto",
+    technicalTerms: Array.isArray(lecture.technical_terms) ? lecture.technical_terms : [],
+    referenceUrl: lecture.reference_url ?? undefined,
+    referenceText: lecture.reference_text ?? undefined,
+    numQuestions: Number(jobOpts.num_questions ?? 6),
+    difficulty: jobOpts.difficulty ?? "mixed",
+    topic: jobOpts.topic,
+  };
+
+  const onProgress = (msg: string) => {
+    console.log(`[Job ${job.id}] ${msg}`);
+    const level = msg.startsWith("[NOTICE]") ? "notice" : "info";
+    const { step, pct } = inferStepProgress(msg);
+    void recordJobEvent(supabase, job.id, lecture.id, step, msg, level);
+    if (pct !== undefined) {
+      void updateJobStatus(supabase, job.id, { current_step: step, progress_pct: pct });
+    }
+  };
+
+  await updateJobStatus(supabase, job.id, {
+    status: "running",
+    current_step: "starting",
+    progress_pct: 2,
+    started_at: new Date().toISOString(),
+    error_message: null,
+    attempts: (job.attempts ?? 0) + 1,
+  });
+  await recordJobEvent(supabase, job.id, lecture.id, "starting", `Worker claimed job (attempt ${(job.attempts ?? 0) + 1}).`);
+
+  try {
+    let output: PipelineOutput;
+    if (lecture.input_type === "url") {
+      if (!lecture.source_url) throw new Error("Lecture input_type is 'url' but source_url is empty.");
+      output = await runUrlPipeline(lecture.source_url, {
+        settings,
+        options: pipelineOpts,
+        onProgress,
+        checkpoint: ckpt,
+      });
+    } else if (lecture.input_type === "upload" || lecture.input_type === "document") {
+      if (!lecture.storage_path) {
+        throw new Error(`Lecture input_type is '${lecture.input_type}' but storage_path is empty.`);
+      }
+      const inputDir = path.join(runDir, "input");
+      const localDownloaded = path.join(inputDir, path.basename(lecture.storage_path));
+      const filePath = fs.existsSync(localDownloaded)
+        ? localDownloaded
+        : await downloadFromStorage(supabase, settings.supabaseBucket, lecture.storage_path, inputDir);
+
+      if (isMediaExtension(filePath)) {
+        output = await runAudioPipeline(filePath, {
+          settings,
+          options: pipelineOpts,
+          onProgress,
+          checkpoint: ckpt,
+        });
+      } else {
+        output = await runDocumentPipeline(filePath, {
+          settings,
+          options: pipelineOpts,
+          onProgress,
+          checkpoint: ckpt,
+        });
+      }
+    } else if (lecture.input_type === "local_path") {
+      if (!lecture.local_path) {
+        throw new Error("Lecture input_type is 'local_path' but local_path is empty.");
+      }
+      if (!fs.existsSync(lecture.local_path)) {
+        throw new Error(`Local file does not exist on worker PC: ${lecture.local_path}`);
+      }
+      if (isMediaExtension(lecture.local_path)) {
+        output = await runAudioPipeline(lecture.local_path, {
+          settings,
+          options: pipelineOpts,
+          onProgress,
+          checkpoint: ckpt,
+        });
+      } else {
+        output = await runDocumentPipeline(lecture.local_path, {
+          settings,
+          options: pipelineOpts,
+          onProgress,
+          checkpoint: ckpt,
+        });
+      }
+    } else if (lecture.input_type === "text") {
+      if (!lecture.raw_text?.trim()) {
+        throw new Error("Lecture input_type is 'text' but raw_text is empty.");
+      }
+      output = await runTextPipeline(lecture.raw_text, {
+        sourceKind: "transcript",
+        settings,
+        options: pipelineOpts,
+        onProgress,
+        checkpoint: ckpt,
+      });
+    } else {
+      throw new Error(`Unsupported input_type: ${String(lecture.input_type)}`);
+    }
+
+    await updateJobStatus(supabase, job.id, { current_step: "saving_results", progress_pct: 96 });
+
+    // Persist transcript segments if present
+    if (output.transcript && output.transcript.segments.length > 0) {
+      const segRows = output.transcript.segments.map((s) => ({
+        lecture_id: lecture.id,
+        segment_index: s.index,
+        start_sec: s.start_sec,
+        end_sec: s.end_sec,
+        text: s.text,
+        original_text: s.original_text ?? s.text,
+        correction_confidence: s.correction_confidence ?? null,
+        classification: s.classification,
+        is_important_callout: s.is_important_callout,
+        flags: s.flags,
+        is_silence_gap: s.is_silence_gap,
+        whisper_model: s.whisper_model ?? null,
+      }));
+
+      for (let i = 0; i < segRows.length; i += 200) {
+        const batch = segRows.slice(i, i + 200);
+        const { error } = await supabase
+          .from("transcript_segments")
+          .upsert(batch, { onConflict: "lecture_id,segment_index" });
+        if (error) throw new Error(`Failed saving transcript_segments: ${error.message}`);
+      }
+    }
+
+    // Persist notes + glossary + verification report
+    const tocMarkdown = buildTableOfContents(output.notes.notesMarkdown);
+    const { error: notesErr } = await supabase.from("notes").upsert(
+      {
+        lecture_id: lecture.id,
+        notes_markdown: output.notes.notesMarkdown,
+        toc_markdown: tocMarkdown,
+        excluded_markdown: output.notes.excludedMarkdown,
+        glossary: output.notes.glossary,
+        chunk_records: output.notes.chunkRecords,
+        verification_report: output.verification,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "lecture_id" }
+    );
+    if (notesErr) throw new Error(`Failed saving notes: ${notesErr.message}`);
+
+    // Persist practice questions & quiz
+    const { error: quizErr } = await supabase.from("quizzes").insert({
+      lecture_id: lecture.id,
+      title: output.quiz.title,
+      difficulty_filter: output.quiz.difficulty_filter,
+      topic_filter: output.quiz.topic_filter ?? null,
+      practice_questions: output.practiceQuestions.questions,
+      quiz_payload: output.quiz,
+    });
+    if (quizErr) throw new Error(`Failed saving quiz: ${quizErr.message}`);
+
+    // Update lecture summary fields
+    await supabase
+      .from("lectures")
+      .update({
+        term_hints: output.termHints,
+        source_kind: output.sourceKind,
+        whisper_models: output.transcript?.modelsUsed ?? [],
+        has_missing_visual_cue: output.transcript?.hasMissingVisualCue ?? false,
+        notices: output.notices,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", lecture.id);
+
+    await updateJobStatus(supabase, job.id, {
+      status: "completed",
+      current_step: "completed",
+      progress_pct: 100,
+      completed_at: new Date().toISOString(),
+    });
+    await recordJobEvent(supabase, job.id, lecture.id, "completed", "Lecture processing completed.");
+
+    return output;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error(`[Job ${job.id}] Failed: ${errMsg}`);
+    await recordJobEvent(supabase, job.id, lecture.id, "failed", errMsg, "error");
+    await updateJobStatus(supabase, job.id, {
+      status: "failed",
+      current_step: "failed",
+      error_message: errMsg,
+    });
+    throw err;
+  }
+}
+
+export async function pollOnce(supabase: SupabaseClient, settings: WorkerSettings): Promise<boolean> {
+  const { data: queuedJobs, error } = await supabase
+    .from("jobs")
+    .select("*")
+    .eq("status", "queued")
+    .order("created_at", { ascending: true })
+    .limit(1);
+
+  if (error) {
+    console.error(`[Worker] Poll error: ${error.message}`);
+    return false;
+  }
+
+  if (!queuedJobs || queuedJobs.length === 0) {
+    return false;
+  }
+
+  const job = queuedJobs[0] as JobRow;
+  try {
+    await processJob(supabase, job, settings);
+  } catch {
+    // Error already recorded on job row and job_events
+  }
+  return true;
+}
+
+async function main(): Promise<void> {
+  const settings = loadSettings();
+  if (!settings.supabaseUrl || !settings.supabaseServiceRoleKey) {
+    console.error("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in .env to run the worker.");
+    process.exit(1);
+  }
+
+  const supabase = createClient(settings.supabaseUrl, settings.supabaseServiceRoleKey, {
+    auth: { persistSession: false },
+  });
+
+  console.log(`Lecture Assistant worker started. Polling Supabase every 4s (bucket='${settings.supabaseBucket}')...`);
+  let stopping = false;
+  process.on("SIGINT", () => {
+    console.log("\nShutting down worker gracefully...");
+    stopping = true;
+  });
+
+  while (!stopping) {
+    const worked = await pollOnce(supabase, settings);
+    if (!worked && !stopping) {
+      await sleep(4000);
+    }
+  }
+}
+
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]).endsWith("worker.ts");
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error("Worker fatal error:", err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}
