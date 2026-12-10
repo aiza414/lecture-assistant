@@ -1,20 +1,23 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import type {
-  DifficultyFilter,
-  LanguageHint,
-  PracticeQuestionsPayload,
-  QuizPayload,
-  ScriptPreference,
-  TranscriptSegment,
-  VerificationReport,
+import {
+  formatTimestamp,
+  type DifficultyFilter,
+  type LanguageHint,
+  type PracticeQuestionsPayload,
+  type QuizPayload,
+  type ScriptPreference,
+  type TranscriptSegment,
+  type VerificationReport,
 } from "@lecture-assistant/shared";
 import { prepareSpeechAudio, type PreparedAudio } from "./audio.js";
 import { FileCheckpointStore, type CheckpointAdapter } from "./checkpoint.js";
 import { chunkPlainText, chunkTranscript, type TextChunk } from "./chunker.js";
 import { classifySegments } from "./classify.js";
 import { loadSettings, type WorkerSettings } from "./config.js";
+import { correctTranscriptWindows, extractLectureTermHints } from "./contextAdapt.js";
+import { extractTextFromDocument } from "./documents.js";
+import { resolveUrlInput, type VideoExtractor } from "./inputRouter.js";
 import { OpenRouterClient } from "./llmClient.js";
 import { generateNotesMapReduce, type NotesBundle } from "./notes.js";
 import { generatePracticeQuestions, generateQuiz } from "./quiz.js";
@@ -26,6 +29,8 @@ export interface PipelineOptions {
   subject?: string;
   language?: LanguageHint;
   technicalTerms?: string[];
+  referenceText?: string;
+  referenceUrl?: string;
   scriptPreference?: ScriptPreference;
   numQuestions?: number;
   difficulty?: DifficultyFilter;
@@ -41,6 +46,7 @@ export interface PipelineOutput {
   runDir: string;
   sourceKind: string;
   sourceText: string;
+  termHints: string[];
   notes: NotesBundle;
   practiceQuestions: PracticeQuestionsPayload;
   quiz: QuizPayload;
@@ -67,10 +73,38 @@ function buildLlm(
   });
 }
 
+async function resolveReferenceText(
+  options: PipelineOptions,
+  workDir: string,
+  notices: string[],
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  const parts: string[] = [];
+  if (options.referenceText?.trim()) {
+    parts.push(options.referenceText.trim());
+  }
+  if (options.referenceUrl?.trim()) {
+    try {
+      const resolved = await resolveUrlInput(options.referenceUrl.trim(), workDir);
+      if (resolved.kind === "article_text") {
+        parts.push(resolved.text);
+      }
+    } catch (err) {
+      const msg = `Could not fetch reference URL (${options.referenceUrl}): ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      notices.push(msg);
+      onProgress?.(`[NOTICE] ${msg}`);
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
 async function runLlmStages(params: {
   sourceText: string;
   sourceKind: string;
   chunks: TextChunk[];
+  termHints: string[];
   excludedSegments?: TranscriptSegment[];
   hasMissingVisualCue?: boolean;
   settings: WorkerSettings;
@@ -79,6 +113,7 @@ async function runLlmStages(params: {
   runId: string;
   notices: string[];
   transcript: TranscriptResult | null;
+  llm?: OpenRouterClient;
   onProgress?: (msg: string) => void;
   stepOffset: number;
   totalSteps: number;
@@ -87,6 +122,7 @@ async function runLlmStages(params: {
     sourceText,
     sourceKind,
     chunks,
+    termHints,
     excludedSegments,
     hasMissingVisualCue,
     settings,
@@ -100,7 +136,7 @@ async function runLlmStages(params: {
     totalSteps,
   } = params;
 
-  const llm = buildLlm(settings, notices, onProgress);
+  const llm = params.llm ?? buildLlm(settings, notices, onProgress);
 
   onProgress?.(`[${stepOffset + 1}/${totalSteps}] Generating detailed study notes & glossary...`);
   const notes = await generateNotesMapReduce(chunks, llm, {
@@ -108,7 +144,7 @@ async function runLlmStages(params: {
     lectureTitle: options.title ?? "Lecture Study Notes",
     subject: options.subject ?? "",
     language: options.language ?? "mixed",
-    technicalTerms: options.technicalTerms ?? [],
+    technicalTerms: termHints,
     sourceKind,
     excludedSegments,
     hasMissingVisualCue,
@@ -151,6 +187,7 @@ async function runLlmStages(params: {
     runDir: ckpt.runDir,
     sourceKind,
     sourceText,
+    termHints,
     notes,
     practiceQuestions,
     quiz,
@@ -176,8 +213,21 @@ export async function runAudioPipeline(
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
   const notices: string[] = [];
   const onProgress = params?.onProgress;
+  const llm = buildLlm(settings, notices, onProgress);
 
-  onProgress?.(`[1/7] Probing media, extracting 16 kHz mono audio, and detecting speech regions...`);
+  onProgress?.(`[1/8] Context Pass 1: Extracting lecture technical term hints...`);
+  const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
+  const termHints = await extractLectureTermHints({
+    title: options.title,
+    subject: options.subject,
+    referenceText: refText,
+    userTerms: options.technicalTerms,
+    llm,
+    checkpoint: ckpt,
+  });
+  onProgress?.(`Prepared ${termHints.length} lecture term hint(s).`);
+
+  onProgress?.(`[2/8] Probing media, extracting 16 kHz mono audio, and detecting speech regions...`);
   let prepared = await ckpt.loadJson<PreparedAudio>("prepared_audio.json");
   if (prepared) {
     onProgress?.(
@@ -196,11 +246,11 @@ export async function runAudioPipeline(
     );
   }
 
-  onProgress?.(`[2/7] Transcribing speech pieces with Groq Whisper...`);
+  onProgress?.(`[3/8] Context Pass 2: Transcribing speech pieces with Groq Whisper...`);
   const transcript = await transcribePieces(prepared.pieces, prepared.silenceGaps, settings, {
     checkpoint: ckpt,
     language: options.language ?? "mixed",
-    customVocabulary: options.technicalTerms ?? [],
+    customVocabulary: termHints,
     scriptPreference: options.scriptPreference ?? "auto",
     onNotice: (msg) => {
       notices.push(msg);
@@ -213,7 +263,6 @@ export async function runAudioPipeline(
     }).`
   );
 
-  // If pure silence or empty transcript, handle gracefully without inventing notes
   const hasSpeechSegments = transcript.segments.some((s) => !s.is_silence_gap);
   if (!hasSpeechSegments) {
     const gapText =
@@ -266,6 +315,7 @@ export async function runAudioPipeline(
       runDir: ckpt.runDir,
       sourceKind: "audio",
       sourceText: gapText,
+      termHints,
       notes: {
         title: options.title ?? "Lecture Study Notes",
         notesMarkdown: emptyNotesMarkdown,
@@ -281,14 +331,23 @@ export async function runAudioPipeline(
     };
   }
 
-  onProgress?.(`[3/7] Classifying segments (lecture content vs administrative / off-topic / unclear)...`);
-  const llmForClassify = buildLlm(settings, notices, onProgress);
-  const classified = await classifySegments(transcript.segments, llmForClassify, {
+  onProgress?.(`[4/8] Context Pass 3: Applying high-confidence windowed transcript corrections...`);
+  const correctedSegments = await correctTranscriptWindows(transcript.segments, termHints, llm, {
+    checkpoint: ckpt,
+    onProgress,
+  });
+  transcript.segments = correctedSegments;
+  transcript.fullText = correctedSegments
+    .map((s) => (s.is_silence_gap ? s.text : `[${formatTimestamp(s.start_sec)}] ${s.text}`))
+    .join("\n");
+
+  onProgress?.(`[5/8] Classifying segments (lecture content vs administrative / off-topic / unclear)...`);
+  const classified = await classifySegments(correctedSegments, llm, {
     checkpoint: ckpt,
     onProgress,
   });
 
-  onProgress?.(`[4/7] Chunking lecture transcript at pauses and topic boundaries...`);
+  onProgress?.(`[6/8] Chunking lecture transcript at pauses and topic boundaries...`);
   let chunks = await ckpt.loadJson<TextChunk[]>("chunks.json");
   if (!chunks) {
     chunks = chunkTranscript(classified.includedSegments, {
@@ -304,6 +363,7 @@ export async function runAudioPipeline(
     sourceText: transcript.fullText,
     sourceKind: "audio",
     chunks,
+    termHints,
     excludedSegments: classified.excludedSegments,
     hasMissingVisualCue: transcript.hasMissingVisualCue,
     settings,
@@ -312,9 +372,10 @@ export async function runAudioPipeline(
     runId,
     notices,
     transcript,
+    llm,
     onProgress,
-    stepOffset: 4,
-    totalSteps: 7,
+    stepOffset: 5,
+    totalSteps: 8,
   });
 }
 
@@ -341,10 +402,22 @@ export async function runTextPipeline(
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
   const notices: string[] = [];
   const onProgress = params?.onProgress;
+  const llm = buildLlm(settings, notices, onProgress);
 
   await ckpt.saveText("source.txt", cleaned);
 
-  onProgress?.(`[1/4] Chunking text at topic/paragraph boundaries...`);
+  onProgress?.(`[1/5] Context Pass 1: Extracting lecture term hints...`);
+  const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
+  const termHints = await extractLectureTermHints({
+    title: options.title,
+    subject: options.subject,
+    referenceText: refText || cleaned.slice(0, 4000),
+    userTerms: options.technicalTerms,
+    llm,
+    checkpoint: ckpt,
+  });
+
+  onProgress?.(`[2/5] Chunking text at topic/paragraph boundaries...`);
   let chunks = await ckpt.loadJson<TextChunk[]>("chunks.json");
   if (!chunks) {
     chunks = chunkPlainText(cleaned, {
@@ -360,14 +433,79 @@ export async function runTextPipeline(
     sourceText: cleaned,
     sourceKind,
     chunks,
+    termHints,
     settings,
     options,
     ckpt,
     runId,
     notices,
     transcript: null,
+    llm,
     onProgress,
-    stepOffset: 1,
-    totalSteps: 4,
+    stepOffset: 2,
+    totalSteps: 5,
+  });
+}
+
+export async function runUrlPipeline(
+  url: string,
+  params?: {
+    settings?: WorkerSettings;
+    options?: PipelineOptions;
+    onProgress?: (msg: string) => void;
+    checkpoint?: CheckpointAdapter;
+    videoExtractor?: VideoExtractor;
+  }
+): Promise<PipelineOutput> {
+  const settings = params?.settings ?? loadSettings();
+  const options = { ...(params?.options ?? {}) };
+  const runId = options.runId ?? crypto.randomBytes(6).toString("hex");
+  const runDir = path.join(settings.workDir, runId);
+  const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
+
+  params?.onProgress?.(`Resolving URL input safely: ${url}`);
+  const resolved = await resolveUrlInput(url, ckpt.runDir, {
+    videoExtractor: params?.videoExtractor,
+  });
+
+  if (!options.title && resolved.suggestedTitle) {
+    options.title = resolved.suggestedTitle;
+  }
+
+  if (resolved.kind === "audio_file") {
+    return runAudioPipeline(resolved.filePath, {
+      settings,
+      options: { ...options, runId },
+      onProgress: params?.onProgress,
+      checkpoint: ckpt,
+    });
+  }
+
+  return runTextPipeline(resolved.text, {
+    sourceKind: "article",
+    settings,
+    options: { ...options, runId },
+    onProgress: params?.onProgress,
+    checkpoint: ckpt,
+  });
+}
+
+export async function runDocumentPipeline(
+  docPath: string,
+  params?: {
+    settings?: WorkerSettings;
+    options?: PipelineOptions;
+    onProgress?: (msg: string) => void;
+    checkpoint?: CheckpointAdapter;
+  }
+): Promise<PipelineOutput> {
+  params?.onProgress?.(`Extracting text from document: ${path.basename(docPath)}`);
+  const extracted = await extractTextFromDocument(docPath);
+  return runTextPipeline(extracted.text, {
+    sourceKind: extracted.kind,
+    settings: params?.settings,
+    options: params?.options,
+    onProgress: params?.onProgress,
+    checkpoint: params?.checkpoint,
   });
 }
