@@ -1,0 +1,8 @@
+{
+  "name": "@lecture-assistant/web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "echo Web UI not yet initialized (Milestone 4)"
+  }
+}

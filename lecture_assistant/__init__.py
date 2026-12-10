@@ -1,1 +1,0 @@
-"""Lecture Assistant package."""

@@ -1,0 +1,27 @@
+{
+  "name": "lecture-assistant",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "worker",
+    "web"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=shared run build",
+    "build:worker": "npm --workspace=worker run build",
+    "build": "npm run build:shared && npm run build:worker",
+    "cli": "npm --workspace=worker run cli --",
+    "worker": "npm --workspace=worker run start",
+    "dev:web": "npm --workspace=web run dev",
+    "test": "vitest run",
+    "typecheck": "npm run build:shared && npm --workspace=shared run typecheck && npm --workspace=worker run typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

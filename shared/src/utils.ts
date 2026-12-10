@@ -1,0 +1,144 @@
+import type { QuizGradeResult, QuizPayload, QuizQuestionGrade } from "./schemas.js";
+
+/**
+ * Format seconds as `hh:mm:ss`.
+ */
+export function formatTimestamp(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function slugifyHeading(text: string): string {
+  const slug = text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .replace(/[\s_]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "section";
+}
+
+/**
+ * Ensure chunk notes only use H2 (##) and H3 (###) so H1 is reserved for document title.
+ */
+export function normalizeChunkHeadings(md: string): string {
+  const outLines: string[] = [];
+  for (const line of md.split(/\r?\n/)) {
+    const match = line.match(/^(#{1,6})\s+(.*)$/);
+    if (match) {
+      let level = match[1].length;
+      if (level === 1) level = 2;
+      else if (level > 3) level = 3;
+      outLines.push(`${"#".repeat(level)} ${match[2].trim()}`);
+    } else {
+      outLines.push(line);
+    }
+  }
+  return outLines.join("\n").trim();
+}
+
+/**
+ * Build a deterministic Markdown Table of Contents from ## and ### headings.
+ */
+export function buildTableOfContents(markdownBody: string): string {
+  const tocLines: string[] = ["## Table of Contents", ""];
+  const seenSlugs = new Map<string, number>();
+
+  for (const line of markdownBody.split(/\r?\n/)) {
+    const match = line.match(/^(#{2,3})\s+(.*)$/);
+    if (!match) continue;
+    const level = match[1].length;
+    const headingText = match[2].trim();
+    const baseSlug = slugifyHeading(headingText);
+    const count = seenSlugs.get(baseSlug) ?? 0;
+    seenSlugs.set(baseSlug, count + 1);
+    const slug = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+    const indent = level === 2 ? "" : "  ";
+    tocLines.push(`${indent}- [${headingText}](#${slug})`);
+  }
+
+  if (tocLines.length === 2) {
+    tocLines.push("- *(No sections detected)*");
+  }
+  return tocLines.join("\n");
+}
+
+/**
+ * Extract raw JSON payload from optional markdown code fences or surrounding prose.
+ */
+export function stripJsonFences(raw: string): string {
+  const text = raw.trim();
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch) {
+    return fenceMatch[1].trim();
+  }
+  const firstBrace = text.indexOf("{");
+  const firstBracket = text.indexOf("[");
+  const candidates = [firstBrace, firstBracket].filter((idx) => idx !== -1);
+  if (candidates.length === 0) return text;
+  const start = Math.min(...candidates);
+  const end = Math.max(text.lastIndexOf("}"), text.lastIndexOf("]"));
+  if (end > start) {
+    return text.slice(start, end + 1).trim();
+  }
+  return text;
+}
+
+/**
+ * Grade user answers against a validated QuizPayload and return missed-question review links.
+ */
+export function gradeQuiz(quiz: QuizPayload, userAnswers: Record<number, string>): QuizGradeResult {
+  const results: QuizQuestionGrade[] = [];
+  let correctCount = 0;
+
+  for (const q of quiz.questions) {
+    const given = (userAnswers[q.id] ?? "").trim();
+    const expected = q.correct_answer.trim();
+    let isCorrect = false;
+
+    if (q.format === "mcq" || q.format === "true_false") {
+      isCorrect = given.toLowerCase() === expected.toLowerCase();
+    } else {
+      const expTokens = new Set(expected.toLowerCase().split(/\s+/).filter((w) => w.length > 2));
+      const givTokens = new Set(given.toLowerCase().split(/\s+/).filter((w) => w.length > 2));
+      if (expTokens.size === 0) {
+        isCorrect = given.toLowerCase() === expected.toLowerCase();
+      } else {
+        let shared = 0;
+        for (const tok of expTokens) {
+          if (givTokens.has(tok)) shared += 1;
+        }
+        const overlap = shared / expTokens.size;
+        isCorrect = given.toLowerCase() === expected.toLowerCase() || overlap >= 0.6;
+      }
+    }
+
+    if (isCorrect) correctCount += 1;
+
+    results.push({
+      id: q.id,
+      prompt: q.prompt,
+      format: q.format,
+      user_answer: given,
+      correct_answer: q.correct_answer,
+      is_correct: isCorrect,
+      explanation: q.explanation,
+      source_section: q.source_section,
+      source_timestamp: q.source_timestamp,
+    });
+  }
+
+  const total = quiz.questions.length;
+  const scorePercent = total > 0 ? Math.round((correctCount / total) * 1000) / 10 : 0;
+  const missed = results.filter((r) => !r.is_correct);
+  return {
+    total,
+    correct: correctCount,
+    score_percent: scorePercent,
+    results,
+    missed,
+  };
+}

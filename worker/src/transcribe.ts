@@ -1,0 +1,557 @@
+import fs from "node:fs";
+import Groq from "groq-sdk";
+import {
+  formatTimestamp,
+  type LanguageHint,
+  type ScriptPreference,
+  type TranscriptSegment,
+} from "@lecture-assistant/shared";
+import type { AudioPiece, SilenceGap } from "./audio.js";
+import type { CheckpointAdapter } from "./checkpoint.js";
+import type { WorkerSettings } from "./config.js";
+
+export const GROQ_PRIMARY_WHISPER_MODEL = "whisper-large-v3";
+export const GROQ_FALLBACK_WHISPER_MODEL = "whisper-large-v3-turbo";
+
+export class TranscriptionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TranscriptionError";
+  }
+}
+
+export interface RawGroqSegment {
+  start: number;
+  end: number;
+  text: string;
+  no_speech_prob?: number;
+  avg_logprob?: number;
+  compression_ratio?: number;
+}
+
+export interface ScriptStats {
+  devanagariChars: number;
+  latinChars: number;
+  arabicChars: number;
+  detectedMode: string;
+  normalizedMode: string;
+}
+
+export interface TranscriptResult {
+  segments: TranscriptSegment[];
+  fullText: string;
+  scriptStats: ScriptStats;
+  modelsUsed: string[];
+  fallbackUsed: boolean;
+  warnings: string[];
+  hasMissingVisualCue: boolean;
+}
+
+const DEVANAGARI_VOWELS: Record<string, string> = {
+  अ: "a", आ: "aa", इ: "i", ई: "ee", उ: "u", ऊ: "oo",
+  ऋ: "ri", ए: "e", ऐ: "ai", ओ: "o", औ: "au", अं: "am", अः: "ah",
+};
+const DEVANAGARI_MATRAS: Record<string, string> = {
+  "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+  "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+  "ं": "n", "ँ": "n", "ः": "h", "्": "",
+};
+const DEVANAGARI_CONSONANTS: Record<string, string> = {
+  क: "k", ख: "kh", ग: "g", घ: "gh", ङ: "ng",
+  च: "ch", छ: "chh", ज: "j", झ: "jh", ञ: "ny",
+  ट: "t", ठ: "th", ड: "d", ढ: "dh", ण: "n",
+  त: "t", थ: "th", द: "d", ध: "dh", न: "n",
+  प: "p", फ: "ph", ब: "b", भ: "bh", म: "m",
+  य: "y", र: "r", ल: "l", व: "v",
+  श: "sh", ष: "sh", स: "s", ह: "h",
+  "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+};
+const DEVANAGARI_DIGITS: Record<string, string> = {
+  "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+  "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+};
+
+const HALLUCINATION_PATTERNS = [
+  /^thank you( very much| so much)?[.!]*$/i,
+  /^thanks for watching[.!]*$/i,
+  /^please subscribe[.!]*$/i,
+  /^subscribe( to our channel)?[.!]*$/i,
+  /^like and subscribe[.!]*$/i,
+  /^translating\.{0,3}$/i,
+  /^subtitles by\b.*$/i,
+  /^captioned by\b.*$/i,
+  /^amara\.org\b.*$/i,
+  /^bye[.!]*$/i,
+  /^you$/i,
+  /^\.+$/,
+];
+
+const VISUAL_MISSING_CUE_RE = /\b(as you can see|look at (this|the board|the screen|slide)|on the board|yahan dekhiye|board pe|screen pe)\b/i;
+const NEGATION_RE = /\b(no|not|never|cannot|can't|don't|doesn't|didn't|won't|nahi|nahin|mat|na)\b/i;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function buildWhisperPrompt(
+  customVocabulary: string[] = [],
+  language: LanguageHint = "mixed",
+  scriptPreference: ScriptPreference = "auto"
+): string | undefined {
+  const parts: string[] = [];
+  if (language === "mixed") {
+    if (scriptPreference === "roman") {
+      parts.push("Transcribe Hindi and English code-mixed lecture in clean Roman script.");
+    } else if (scriptPreference === "devanagari") {
+      parts.push("Transcribe Hindi in Devanagari script and English technical terms in English.");
+    } else {
+      parts.push("Accurate academic lecture transcript preserving technical terms.");
+    }
+  } else if (language === "hi") {
+    parts.push("Transcribe Hindi lecture clearly using consistent Devanagari script.");
+  }
+
+  const vocab = customVocabulary.map((t) => t.trim()).filter(Boolean);
+  if (vocab.length > 0) {
+    parts.push(`Key technical terms: ${vocab.slice(0, 50).join(", ")}.`);
+  }
+  const prompt = parts.join(" ").trim();
+  return prompt || undefined;
+}
+
+export function inspectScript(text: string): {
+  devanagariChars: number;
+  latinChars: number;
+  arabicChars: number;
+  mode: string;
+} {
+  let dev = 0;
+  let lat = 0;
+  let arb = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x0900 && code <= 0x097f) dev += 1;
+    else if (code >= 0x0600 && code <= 0x06ff) arb += 1;
+    else if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) lat += 1;
+  }
+  let mode = "roman";
+  if (dev > 0 && lat > 0) mode = "mixed_devanagari_roman";
+  else if (dev > 0) mode = "devanagari";
+  else if (arb > 0 && dev === 0) mode = "unexpected_arabic_script";
+  return { devanagariChars: dev, latinChars: lat, arabicChars: arb, mode };
+}
+
+export function transliterateDevanagariToRoman(text: string): string {
+  let converted = text.replace(/[०-९]/g, (d) => DEVANAGARI_DIGITS[d] ?? d);
+  converted = converted.replace(/।/g, ".").replace(/॥/g, ".");
+
+  const out: string[] = [];
+  for (let i = 0; i < converted.length; i++) {
+    let ch = converted[i];
+    if (i + 1 < converted.length && converted[i + 1] === "\u093c" && DEVANAGARI_CONSONANTS[ch + "\u093c"]) {
+      ch = ch + "\u093c";
+      i += 1;
+    }
+    if (DEVANAGARI_VOWELS[ch]) {
+      out.push(DEVANAGARI_VOWELS[ch]);
+    } else if (DEVANAGARI_CONSONANTS[ch]) {
+      const base = DEVANAGARI_CONSONANTS[ch];
+      const nextCh = i + 1 < converted.length ? converted[i + 1] : "";
+      if (nextCh && nextCh in DEVANAGARI_MATRAS) {
+        out.push(base + DEVANAGARI_MATRAS[nextCh]);
+        i += 1;
+      } else if (nextCh && (DEVANAGARI_CONSONANTS[nextCh] || DEVANAGARI_VOWELS[nextCh])) {
+        out.push(base + "a");
+      } else {
+        out.push(base);
+      }
+    } else if (ch in DEVANAGARI_MATRAS) {
+      out.push(DEVANAGARI_MATRAS[ch]);
+    } else {
+      out.push(ch);
+    }
+  }
+  return out.join("");
+}
+
+export function normalizeTextWhitespace(text: string): string {
+  return text
+    .normalize("NFC")
+    .replace(/।/g, ". ")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,.;:?!])/g, "$1")
+    .trim();
+}
+
+/**
+ * Filter out Whisper quality anomalies:
+ * no_speech_prob > 0.6, avg_logprob < -1.0, or compression_ratio > 2.4.
+ */
+export function shouldDropWhisperSegment(seg: RawGroqSegment): boolean {
+  if (typeof seg.no_speech_prob === "number" && seg.no_speech_prob > 0.6) return true;
+  if (typeof seg.avg_logprob === "number" && seg.avg_logprob < -1.0) return true;
+  if (typeof seg.compression_ratio === "number" && seg.compression_ratio > 2.4) return true;
+  return false;
+}
+
+/**
+ * Detect standalone Whisper hallucinations ("Thank you", "Thanks for watching", "Subtitles by...", etc.)
+ * when they appear as short isolated segments, especially at the start or end.
+ */
+export function isStandaloneHallucination(
+  text: string,
+  opts: { isEdge: boolean; durationSec: number; isIsolated: boolean }
+): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return true;
+  const wordCount = cleaned.split(/\s+/).length;
+  if (wordCount > 8) return false;
+  const matchesKnown = HALLUCINATION_PATTERNS.some((re) => re.test(cleaned));
+  if (!matchesKnown) return false;
+  return opts.isEdge || opts.isIsolated || opts.durationSec <= 4.0;
+}
+
+/**
+ * Collapse/remove repeated-loop text (e.g. a word or short phrase repeated >= 3 consecutive times).
+ */
+export function removeRepeatedLoops(text: string): string {
+  let out = text.trim();
+  if (!out) return "";
+
+  // Collapse repeated short phrases (1 to 6 words) appearing 3+ times back-to-back
+  out = out.replace(/\b((?:\S+\s+){0,5}\S+)(?:[\s,;.]+\1){2,}\b/gi, "$1");
+
+  // Deduplicate identical consecutive sentences if repeated >= 2 times
+  const sentences = out.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const deduped: string[] = [];
+  for (const s of sentences) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.toLowerCase() === s.toLowerCase()) {
+      continue;
+    }
+    deduped.push(s);
+  }
+  return normalizeTextWhitespace(deduped.join(" "));
+}
+
+export function filterAndCleanGroqSegments(
+  rawSegments: RawGroqSegment[],
+  pieceStartOffsetSec: number,
+  whisperModel: string
+): TranscriptSegment[] {
+  const qualityKept = rawSegments.filter((seg) => seg.text?.trim() && !shouldDropWhisperSegment(seg));
+  const out: TranscriptSegment[] = [];
+
+  for (let i = 0; i < qualityKept.length; i++) {
+    const seg = qualityKept[i];
+    const dur = Math.max(0, seg.end - seg.start);
+    const isEdge = i === 0 || i === qualityKept.length - 1;
+    const isIsolated = qualityKept.length === 1;
+
+    let cleanedText = removeRepeatedLoops(normalizeTextWhitespace(seg.text));
+    if (!cleanedText) continue;
+
+    if (isStandaloneHallucination(cleanedText, { isEdge, durationSec: dur, isIsolated })) {
+      continue;
+    }
+
+    const flags: string[] = [];
+    const lowConfidence =
+      (typeof seg.avg_logprob === "number" && seg.avg_logprob < -0.6) ||
+      (typeof seg.no_speech_prob === "number" && seg.no_speech_prob > 0.35);
+    if (lowConfidence && NEGATION_RE.test(cleanedText)) {
+      flags.push("low_confidence_negation");
+    }
+
+    out.push({
+      index: 0, // assigned after merge
+      start_sec: Number((pieceStartOffsetSec + Math.max(0, seg.start)).toFixed(3)),
+      end_sec: Number((pieceStartOffsetSec + Math.max(seg.start, seg.end)).toFixed(3)),
+      text: cleanedText,
+      original_text: cleanedText,
+      classification: "lecture_content",
+      is_important_callout: false,
+      flags,
+      is_silence_gap: false,
+      whisper_model: whisperModel,
+    });
+  }
+
+  return out;
+}
+
+async function callGroqWithModel(
+  groq: Groq,
+  piecePath: string,
+  model: string,
+  opts: { prompt?: string; languageHint?: "en" | "hi" }
+): Promise<RawGroqSegment[]> {
+  const resp = await groq.audio.transcriptions.create({
+    file: fs.createReadStream(piecePath),
+    model,
+    response_format: "verbose_json",
+    timestamp_granularities: ["segment"],
+    temperature: 0,
+    ...(opts.prompt ? { prompt: opts.prompt } : {}),
+    ...(opts.languageHint ? { language: opts.languageHint } : {}),
+  });
+
+  const anyResp = resp as unknown as {
+    text?: string;
+    segments?: Array<{
+      start?: number;
+      end?: number;
+      text?: string;
+      no_speech_prob?: number;
+      avg_logprob?: number;
+      compression_ratio?: number;
+    }>;
+  };
+
+  if (Array.isArray(anyResp.segments) && anyResp.segments.length > 0) {
+    return anyResp.segments.map((s) => ({
+      start: Number(s.start ?? 0),
+      end: Number(s.end ?? s.start ?? 0),
+      text: String(s.text ?? "").trim(),
+      no_speech_prob: typeof s.no_speech_prob === "number" ? s.no_speech_prob : undefined,
+      avg_logprob: typeof s.avg_logprob === "number" ? s.avg_logprob : undefined,
+      compression_ratio: typeof s.compression_ratio === "number" ? s.compression_ratio : undefined,
+    }));
+  }
+
+  const text = (anyResp.text ?? "").trim();
+  if (!text) return [];
+  return [{ start: 0, end: 0, text }];
+}
+
+function resolveLanguageHint(language: LanguageHint): "en" | "hi" | undefined {
+  if (language === "en") return "en";
+  if (language === "hi") return "hi";
+  return undefined;
+}
+
+export async function transcribePieces(
+  pieces: AudioPiece[],
+  silenceGaps: SilenceGap[],
+  settings: WorkerSettings,
+  options?: {
+    checkpoint?: CheckpointAdapter;
+    language?: LanguageHint;
+    customVocabulary?: string[];
+    scriptPreference?: ScriptPreference;
+    onNotice?: (msg: string) => void;
+  }
+): Promise<TranscriptResult> {
+  const ckpt = options?.checkpoint;
+  if (ckpt) {
+    const cached = await ckpt.loadJson<TranscriptResult>("transcript.json");
+    if (cached) return cached;
+  }
+
+  const language = options?.language ?? "mixed";
+  const scriptPref = options?.scriptPreference ?? "auto";
+  const prompt = buildWhisperPrompt(options?.customVocabulary ?? [], language, scriptPref);
+  const languageHint = resolveLanguageHint(language);
+
+  const warnings: string[] = [];
+  const notify = (msg: string) => {
+    warnings.push(msg);
+    options?.onNotice?.(msg);
+  };
+
+  // If 0 speech pieces (e.g. pure silence), do not call Groq at all.
+  const modelsUsedSet = new Set<string>();
+  let fallbackUsed = false;
+  const collectedSegments: TranscriptSegment[] = [];
+
+  if (pieces.length > 0) {
+    if (!settings.groqApiKey) {
+      throw new TranscriptionError("GROQ_API_KEY is missing in environment.");
+    }
+    const groq = new Groq({ apiKey: settings.groqApiKey, timeout: 180_000 });
+
+    for (const piece of pieces) {
+      const ckptKey = `transcript_pieces/${String(piece.index).padStart(4, "0")}.json`;
+      if (ckpt) {
+        const cachedPiece = await ckpt.loadJson<{
+          model: string;
+          fallbackUsed?: boolean;
+          segments: TranscriptSegment[];
+        }>(ckptKey);
+        if (cachedPiece) {
+          modelsUsedSet.add(cachedPiece.model);
+          if (cachedPiece.fallbackUsed) fallbackUsed = true;
+          collectedSegments.push(...cachedPiece.segments);
+          continue;
+        }
+      }
+
+      let rawSegments: RawGroqSegment[] | null = null;
+      let modelUsed = GROQ_PRIMARY_WHISPER_MODEL;
+      let pieceFallback = false;
+      let primaryErr: unknown;
+
+      // Primary: whisper-large-v3 with exponential backoff retries
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          rawSegments = await callGroqWithModel(groq, piece.path, GROQ_PRIMARY_WHISPER_MODEL, {
+            prompt,
+            languageHint,
+          });
+          modelUsed = GROQ_PRIMARY_WHISPER_MODEL;
+          break;
+        } catch (err) {
+          primaryErr = err;
+          if (attempt < 3) {
+            await sleep(1500 * Math.pow(2, attempt - 1));
+          }
+        }
+      }
+
+      // Fallback: whisper-large-v3-turbo
+      if (rawSegments === null) {
+        pieceFallback = true;
+        fallbackUsed = true;
+        notify(
+          `Groq ${GROQ_PRIMARY_WHISPER_MODEL} failed on piece ${piece.index} (${
+            primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
+          }); falling back to ${GROQ_FALLBACK_WHISPER_MODEL}.`
+        );
+        try {
+          rawSegments = await callGroqWithModel(groq, piece.path, GROQ_FALLBACK_WHISPER_MODEL, {
+            prompt,
+            languageHint,
+          });
+          modelUsed = GROQ_FALLBACK_WHISPER_MODEL;
+        } catch (fbErr) {
+          throw new TranscriptionError(
+            `Both ${GROQ_PRIMARY_WHISPER_MODEL} and ${GROQ_FALLBACK_WHISPER_MODEL} failed on piece ${piece.index}: ${
+              fbErr instanceof Error ? fbErr.message : String(fbErr)
+            }`
+          );
+        }
+      }
+
+      modelsUsedSet.add(modelUsed);
+      const cleaned = filterAndCleanGroqSegments(rawSegments, piece.startSec, modelUsed);
+
+      if (ckpt) {
+        await ckpt.saveJson(ckptKey, {
+          pieceIndex: piece.index,
+          model: modelUsed,
+          fallbackUsed: pieceFallback,
+          segments: cleaned,
+        });
+      }
+      collectedSegments.push(...cleaned);
+    }
+  }
+
+  // Merge long silence gaps (>20s) into the timeline
+  for (const gap of silenceGaps) {
+    const marker = `[No speech ${formatTimestamp(gap.startSec)}-${formatTimestamp(gap.endSec)}]`;
+    collectedSegments.push({
+      index: 0,
+      start_sec: gap.startSec,
+      end_sec: gap.endSec,
+      text: marker,
+      original_text: marker,
+      classification: "lecture_content",
+      is_important_callout: false,
+      flags: ["silence_gap"],
+      is_silence_gap: true,
+    });
+  }
+
+  // Sort chronologically
+  collectedSegments.sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
+
+  // Script normalization across non-gap segments
+  const speechText = collectedSegments
+    .filter((s) => !s.is_silence_gap)
+    .map((s) => s.text)
+    .join(" ");
+  const preStats = inspectScript(speechText);
+  if (preStats.arabicChars > 0) {
+    notify(
+      `Detected ${preStats.arabicChars} Perso-Arabic script characters in ASR output; check language/script settings.`
+    );
+  }
+
+  let targetMode: string = scriptPref;
+  if (scriptPref === "auto") {
+    const total = preStats.devanagariChars + preStats.latinChars;
+    if (total > 0 && preStats.devanagariChars > 0 && preStats.latinChars / total >= 0.8) {
+      targetMode = "roman";
+      notify("Mixed Devanagari/Roman detected with Roman dominant; normalized stray Devanagari to Roman.");
+    } else if (preStats.devanagariChars > 0) {
+      targetMode = "devanagari_plus_english";
+    } else {
+      targetMode = "roman";
+    }
+  }
+
+  const normalizedSegments: TranscriptSegment[] = [];
+  for (let i = 0; i < collectedSegments.length; i++) {
+    const seg = collectedSegments[i];
+    if (seg.is_silence_gap) {
+      normalizedSegments.push({ ...seg, index: i });
+      continue;
+    }
+    let txt = normalizeTextWhitespace(seg.text);
+    if (targetMode === "roman") {
+      txt = normalizeTextWhitespace(transliterateDevanagariToRoman(txt));
+    }
+    if (!txt) continue;
+    normalizedSegments.push({
+      ...seg,
+      index: normalizedSegments.length,
+      text: txt,
+      original_text: seg.original_text ?? txt,
+    });
+  }
+
+  // Re-index sequentially
+  normalizedSegments.forEach((s, idx) => {
+    s.index = idx;
+  });
+
+  const postText = normalizedSegments
+    .filter((s) => !s.is_silence_gap)
+    .map((s) => s.text)
+    .join(" ");
+  const postStats = inspectScript(postText);
+
+  const hasMissingVisualCue =
+    silenceGaps.length > 0 || VISUAL_MISSING_CUE_RE.test(postText);
+  if (hasMissingVisualCue) {
+    notify(
+      "Detected long silences or references to visual board/slide content; slides or board content may be missing (consider uploading slides as a document)."
+    );
+  }
+
+  const fullText = normalizedSegments
+    .map((s) => (s.is_silence_gap ? s.text : `[${formatTimestamp(s.start_sec)}] ${s.text}`))
+    .join("\n");
+
+  const result: TranscriptResult = {
+    segments: normalizedSegments,
+    fullText,
+    scriptStats: {
+      devanagariChars: postStats.devanagariChars,
+      latinChars: postStats.latinChars,
+      arabicChars: postStats.arabicChars,
+      detectedMode: preStats.mode,
+      normalizedMode: targetMode,
+    },
+    modelsUsed: [...modelsUsedSet],
+    fallbackUsed,
+    warnings,
+    hasMissingVisualCue,
+  };
+
+  if (ckpt) {
+    await ckpt.saveJson("transcript.json", result);
+  }
+  return result;
+}
