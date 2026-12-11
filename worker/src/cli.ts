@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import type { DifficultyFilter, LanguageHint, ScriptPreference } from "@lecture-assistant/shared";
+import {
+  normalizeLanguageHint,
+  normalizeScriptPreference,
+  type DifficultyFilter,
+} from "@lecture-assistant/shared";
 import { loadSettings } from "./config.js";
 import { extractTextFromDocument } from "./documents.js";
 import {
@@ -23,7 +27,7 @@ async function main(): Promise<void> {
       title: { type: "string", default: "Lecture Study Notes" },
       subject: { type: "string", default: "" },
       language: { type: "string", default: "mixed" },
-      script: { type: "string", default: "auto" },
+      script: { type: "string", default: "mixed" },
       terms: { type: "string", default: "" },
       "ref-url": { type: "string" },
       "ref-file": { type: "string" },
@@ -65,8 +69,8 @@ async function main(): Promise<void> {
   const options = {
     title: values.title ?? "Lecture Study Notes",
     subject: values.subject ?? "",
-    language: (values.language as LanguageHint) ?? "mixed",
-    scriptPreference: (values.script as ScriptPreference) ?? "auto",
+    language: normalizeLanguageHint(values.language),
+    scriptPreference: normalizeScriptPreference(values.script),
     technicalTerms: terms,
     referenceText,
     referenceUrl: values["ref-url"],

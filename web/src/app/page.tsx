@@ -64,7 +64,7 @@ export default function HomePage() {
   const [localPath, setLocalPath] = useState("");
 
   const [language, setLanguage] = useState<LanguageHint>("mixed");
-  const [scriptPreference, setScriptPreference] = useState<ScriptPreference>("auto");
+  const [scriptPreference, setScriptPreference] = useState<ScriptPreference>("mixed");
   const [numQuestions, setNumQuestions] = useState(6);
   const [difficulty, setDifficulty] = useState<DifficultyFilter>("mixed");
   const [topic, setTopic] = useState("");
@@ -392,7 +392,7 @@ export default function HomePage() {
               id="raw-text"
               rows={7}
               required
-              placeholder="Paste raw transcript or Hinglish/English lecture text here..."
+              placeholder="Paste raw transcript or Urdu/English lecture text here..."
               value={rawText}
               onChange={(e) => setRawText(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
@@ -460,9 +460,9 @@ export default function HomePage() {
               onChange={(e) => setLanguage(e.target.value as LanguageHint)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             >
-              <option value="mixed">Mixed (Hinglish)</option>
+              <option value="mixed">Mixed (Urdu/English)</option>
               <option value="en">English</option>
-              <option value="hi">Hindi</option>
+              <option value="ur">Urdu</option>
             </select>
           </div>
           <div>
@@ -475,9 +475,9 @@ export default function HomePage() {
               onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             >
-              <option value="auto">Auto</option>
-              <option value="roman">Roman (Latin)</option>
-              <option value="devanagari">Devanagari</option>
+              <option value="mixed">Mixed (Urdu + English)</option>
+              <option value="english">English / Roman Urdu</option>
+              <option value="urdu">Urdu script</option>
             </select>
           </div>
           <div>

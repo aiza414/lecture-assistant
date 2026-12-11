@@ -11,9 +11,14 @@
   - Built Next.js 15 App Router Web UI in `web/` (`/` input page with URL, browser-compressed upload, pasted text, and local worker path; `/library` search/filter/retry/delete; `/lectures/[id]` live job polling, KaTeX/GFM Notes Viewer with TOC/Glossary/Verification/Markdown export, interactive gradable Quiz + Practice Flashcards, and searchable Transcript viewer).
 - **Milestone 5 (Complete)**:
   - Added root `vercel.json`, `web/.env.example`, updated `.env.example` and root `package.json` scripts (`build:web`, full workspace `build` and `typecheck`), and wrote `README.md`.
+- **Part A (Complete)**: Free-tier storage rules, media retention (`deleteCompletedLectureBucketFile`), and `worker:cleanup` (`worker/src/cleanup.ts`).
+- **Part B (Complete)**: Groq quota pacing (`worker/src/quota.ts`), `waiting_quota` job status, and UI fallback (`JobProgressPanel`, `/library`).
+- **Part C (Complete)**: Added `supabase/migrations/002_free_tier_and_quota.sql` (`media_path`, `media_deleted_at`, `waiting_quota` status, Urdu/English `lectures` constraints) and `waiting_quota` schema status.
+- **Part D (Complete)**: Switched language/script support from Hindi/Devanagari to Urdu/English (`ur`, `en`, `mixed`; `mixed`, `english`, `urdu`) with legacy normalization (`normalizeLanguageHint`, `normalizeScriptPreference`), updated Whisper/LLM prompts, Web UI selectors, and tests.
 
 ## Next
-1. **User Action**: Paste `supabase/schema.sql` into the Supabase SQL Editor, create private storage bucket `lectures`, set `web/.env.local` / Vercel env vars (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`), and run `npm run worker`.
+1. **User Action**: Run `supabase/migrations/002_free_tier_and_quota.sql` in the Supabase SQL Editor (and `supabase/schema.sql` if initializing a fresh DB).
+2. **Part E**: Update docs/tests if needed and run final verification (`npm test`, `npm run typecheck`, `npm run build`).
 
 ## Run Commands
 - `node test-keys.mjs`

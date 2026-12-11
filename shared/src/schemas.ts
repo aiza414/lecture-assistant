@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-export const LanguageHintSchema = z.enum(["hi", "en", "mixed"]);
+export const LanguageHintSchema = z.enum(["ur", "en", "mixed"]);
 export type LanguageHint = z.infer<typeof LanguageHintSchema>;
 
-export const ScriptPreferenceSchema = z.enum(["auto", "roman", "devanagari"]);
+export const ScriptPreferenceSchema = z.enum(["mixed", "english", "urdu"]);
 export type ScriptPreference = z.infer<typeof ScriptPreferenceSchema>;
 
 export const DifficultySchema = z.enum(["easy", "medium", "hard"]);
@@ -249,7 +249,7 @@ export const CreateLectureJobInputSchema = z.object({
   title: z.string().min(1).default("Untitled Lecture"),
   subject: z.string().default(""),
   language: LanguageHintSchema.default("mixed"),
-  script_preference: ScriptPreferenceSchema.default("auto"),
+  script_preference: ScriptPreferenceSchema.default("mixed"),
   technical_terms: z.array(z.string()).default([]),
   reference_url: z.string().url().optional(),
   reference_text: z.string().optional(),

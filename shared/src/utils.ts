@@ -1,4 +1,36 @@
-import type { QuizGradeResult, QuizPayload, QuizQuestionGrade } from "./schemas.js";
+import type {
+  LanguageHint,
+  QuizGradeResult,
+  QuizPayload,
+  QuizQuestionGrade,
+  ScriptPreference,
+} from "./schemas.js";
+
+/**
+ * Normalize saved or external language hints.
+ * Maps legacy "hi" and any unknown value safely to "mixed".
+ */
+export function normalizeLanguageHint(value: unknown): LanguageHint {
+  if (typeof value !== "string") return "mixed";
+  const norm = value.trim().toLowerCase();
+  if (norm === "ur") return "ur";
+  if (norm === "en") return "en";
+  if (norm === "mixed" || norm === "hi") return "mixed";
+  return "mixed";
+}
+
+/**
+ * Normalize saved or external script preferences.
+ * Maps legacy values ("auto", "roman", "devanagari") and unknown values safely.
+ */
+export function normalizeScriptPreference(value: unknown): ScriptPreference {
+  if (typeof value !== "string") return "mixed";
+  const norm = value.trim().toLowerCase();
+  if (norm === "english" || norm === "roman") return "english";
+  if (norm === "urdu" || norm === "devanagari") return "urdu";
+  if (norm === "mixed" || norm === "auto") return "mixed";
+  return "mixed";
+}
 
 /**
  * Format seconds as `hh:mm:ss`.

@@ -3,6 +3,8 @@ import path from "node:path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
   buildTableOfContents,
+  normalizeLanguageHint,
+  normalizeScriptPreference,
   type DifficultyFilter,
   type InputType,
   type LanguageHint,
@@ -148,8 +150,8 @@ export async function processJob(
     runId: lecture.id,
     title: lecture.title,
     subject: lecture.subject,
-    language: lecture.language ?? "mixed",
-    scriptPreference: lecture.script_preference ?? "auto",
+    language: normalizeLanguageHint(lecture.language),
+    scriptPreference: normalizeScriptPreference(lecture.script_preference),
     technicalTerms: Array.isArray(lecture.technical_terms) ? lecture.technical_terms : [],
     referenceUrl: lecture.reference_url ?? undefined,
     referenceText: lecture.reference_text ?? undefined,

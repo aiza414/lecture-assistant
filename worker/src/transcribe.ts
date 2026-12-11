@@ -3,6 +3,8 @@ import path from "node:path";
 import Groq from "groq-sdk";
 import {
   formatTimestamp,
+  normalizeLanguageHint,
+  normalizeScriptPreference,
   type LanguageHint,
   type ScriptPreference,
   type TranscriptSegment,
@@ -37,9 +39,8 @@ export interface RawGroqSegment {
 }
 
 export interface ScriptStats {
-  devanagariChars: number;
+  urduChars: number;
   latinChars: number;
-  arabicChars: number;
   detectedMode: string;
   normalizedMode: string;
 }
@@ -54,30 +55,6 @@ export interface TranscriptResult {
   hasMissingVisualCue: boolean;
 }
 
-const DEVANAGARI_VOWELS: Record<string, string> = {
-  अ: "a", आ: "aa", इ: "i", ई: "ee", उ: "u", ऊ: "oo",
-  ऋ: "ri", ए: "e", ऐ: "ai", ओ: "o", औ: "au", अं: "am", अः: "ah",
-};
-const DEVANAGARI_MATRAS: Record<string, string> = {
-  "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
-  "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
-  "ं": "n", "ँ": "n", "ः": "h", "्": "",
-};
-const DEVANAGARI_CONSONANTS: Record<string, string> = {
-  क: "k", ख: "kh", ग: "g", घ: "gh", ङ: "ng",
-  च: "ch", छ: "chh", ज: "j", झ: "jh", ञ: "ny",
-  ट: "t", ठ: "th", ड: "d", ढ: "dh", ण: "n",
-  त: "t", थ: "th", द: "d", ध: "dh", न: "n",
-  प: "p", फ: "ph", ब: "b", भ: "bh", म: "m",
-  य: "y", र: "r", ल: "l", व: "v",
-  श: "sh", ष: "sh", स: "s", ह: "h",
-  "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
-};
-const DEVANAGARI_DIGITS: Record<string, string> = {
-  "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
-  "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
-};
-
 const HALLUCINATION_PATTERNS = [
   /^thank you( very much| so much)?[.!]*$/i,
   /^thanks for watching[.!]*$/i,
@@ -91,9 +68,15 @@ const HALLUCINATION_PATTERNS = [
   /^bye[.!]*$/i,
   /^you$/i,
   /^\.+$/,
+  /^(بہت\s+)?شکریہ[۔.!]*$/u,
+  /^دیکھنے کا شکریہ[۔.!]*$/u,
+  /^(چینل کو\s+)?سبسکرائب کریں[۔.!]*$/u,
+  /^لائک اور شیئر کریں[۔.!]*$/u,
+  /^ترجمہ[:\s]*.*$/u,
+  /^سب ٹائٹلز.*$/u,
 ];
 
-const VISUAL_MISSING_CUE_RE = /\b(as you can see|look at (this|the board|the screen|slide)|on the board|yahan dekhiye|board pe|screen pe)\b/i;
+const VISUAL_MISSING_CUE_RE = /\b(as you can see|look at (this|the board|the screen|slide)|on the board|yahan dekhen|board par|screen par)\b/i;
 const NEGATION_RE = /\b(no|not|never|cannot|can't|don't|doesn't|didn't|won't|nahi|nahin|mat|na)\b/i;
 
 function sleep(ms: number): Promise<void> {
@@ -103,19 +86,26 @@ function sleep(ms: number): Promise<void> {
 export function buildWhisperPrompt(
   customVocabulary: string[] = [],
   language: LanguageHint = "mixed",
-  scriptPreference: ScriptPreference = "auto"
+  scriptPreference: ScriptPreference = "mixed"
 ): string | undefined {
+  const normLang = normalizeLanguageHint(language);
+  const normScript = normalizeScriptPreference(scriptPreference);
   const parts: string[] = [];
-  if (language === "mixed") {
-    if (scriptPreference === "roman") {
-      parts.push("Transcribe Hindi and English code-mixed lecture in clean Roman script.");
-    } else if (scriptPreference === "devanagari") {
-      parts.push("Transcribe Hindi in Devanagari script and English technical terms in English.");
-    } else {
-      parts.push("Accurate academic lecture transcript preserving technical terms.");
-    }
-  } else if (language === "hi") {
-    parts.push("Transcribe Hindi lecture clearly using consistent Devanagari script.");
+
+  if (normLang === "en" && normScript === "english") {
+    parts.push("Transcribe academic English lecture clearly, preserving technical terms.");
+  } else if (normScript === "english") {
+    parts.push(
+      "Transcribe the whole lecture in English letters (Urdu parts in Roman Urdu or translated, keeping technical terms as spoken)."
+    );
+  } else if (normScript === "urdu") {
+    parts.push(
+      "Transcribe Urdu in Urdu script and keep English technical terms in English letters."
+    );
+  } else {
+    parts.push(
+      "Transcribe Urdu words in Urdu script and English words and technical terms in English letters, as spoken."
+    );
   }
 
   const vocab = customVocabulary.map((t) => t.trim()).filter(Boolean);
@@ -127,64 +117,34 @@ export function buildWhisperPrompt(
 }
 
 export function inspectScript(text: string): {
-  devanagariChars: number;
+  urduChars: number;
   latinChars: number;
-  arabicChars: number;
   mode: string;
 } {
-  let dev = 0;
+  let urdu = 0;
   let lat = 0;
-  let arb = 0;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code >= 0x0900 && code <= 0x097f) dev += 1;
-    else if (code >= 0x0600 && code <= 0x06ff) arb += 1;
-    else if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) lat += 1;
-  }
-  let mode = "roman";
-  if (dev > 0 && lat > 0) mode = "mixed_devanagari_roman";
-  else if (dev > 0) mode = "devanagari";
-  else if (arb > 0 && dev === 0) mode = "unexpected_arabic_script";
-  return { devanagariChars: dev, latinChars: lat, arabicChars: arb, mode };
-}
-
-export function transliterateDevanagariToRoman(text: string): string {
-  let converted = text.replace(/[०-९]/g, (d) => DEVANAGARI_DIGITS[d] ?? d);
-  converted = converted.replace(/।/g, ".").replace(/॥/g, ".");
-
-  const out: string[] = [];
-  for (let i = 0; i < converted.length; i++) {
-    let ch = converted[i];
-    if (i + 1 < converted.length && converted[i + 1] === "\u093c" && DEVANAGARI_CONSONANTS[ch + "\u093c"]) {
-      ch = ch + "\u093c";
-      i += 1;
-    }
-    if (DEVANAGARI_VOWELS[ch]) {
-      out.push(DEVANAGARI_VOWELS[ch]);
-    } else if (DEVANAGARI_CONSONANTS[ch]) {
-      const base = DEVANAGARI_CONSONANTS[ch];
-      const nextCh = i + 1 < converted.length ? converted[i + 1] : "";
-      if (nextCh && nextCh in DEVANAGARI_MATRAS) {
-        out.push(base + DEVANAGARI_MATRAS[nextCh]);
-        i += 1;
-      } else if (nextCh && (DEVANAGARI_CONSONANTS[nextCh] || DEVANAGARI_VOWELS[nextCh])) {
-        out.push(base + "a");
-      } else {
-        out.push(base);
-      }
-    } else if (ch in DEVANAGARI_MATRAS) {
-      out.push(DEVANAGARI_MATRAS[ch]);
-    } else {
-      out.push(ch);
+    if (
+      (code >= 0x0600 && code <= 0x06ff) ||
+      (code >= 0x0750 && code <= 0x077f) ||
+      (code >= 0xfb50 && code <= 0xfdff) ||
+      (code >= 0xfe70 && code <= 0xfeff)
+    ) {
+      urdu += 1;
+    } else if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
+      lat += 1;
     }
   }
-  return out.join("");
+  let mode = "english";
+  if (urdu > 0 && lat > 0) mode = "mixed";
+  else if (urdu > 0) mode = "urdu";
+  return { urduChars: urdu, latinChars: lat, mode };
 }
 
 export function normalizeTextWhitespace(text: string): string {
   return text
     .normalize("NFC")
-    .replace(/।/g, ". ")
     .replace(/\s+/g, " ")
     .replace(/\s+([,.;:?!])/g, "$1")
     .trim();
@@ -291,7 +251,7 @@ async function callGroqWithModel(
   groq: Groq,
   piecePath: string,
   model: string,
-  opts: { prompt?: string; languageHint?: "en" | "hi" }
+  opts: { prompt?: string; languageHint: "en" | "ur" }
 ): Promise<RawGroqSegment[]> {
   const resp = await groq.audio.transcriptions.create({
     file: fs.createReadStream(piecePath),
@@ -299,8 +259,8 @@ async function callGroqWithModel(
     response_format: "verbose_json",
     timestamp_granularities: ["segment"],
     temperature: 0,
+    language: opts.languageHint,
     ...(opts.prompt ? { prompt: opts.prompt } : {}),
-    ...(opts.languageHint ? { language: opts.languageHint } : {}),
   });
 
   const anyResp = resp as unknown as {
@@ -331,10 +291,9 @@ async function callGroqWithModel(
   return [{ start: 0, end: 0, text }];
 }
 
-function resolveLanguageHint(language: LanguageHint): "en" | "hi" | undefined {
-  if (language === "en") return "en";
-  if (language === "hi") return "hi";
-  return undefined;
+export function resolveWhisperLanguageHint(language: LanguageHint | unknown): "en" | "ur" {
+  const norm = normalizeLanguageHint(language);
+  return norm === "en" ? "en" : "ur";
 }
 
 export interface QuotaPauseInfo {
@@ -378,10 +337,10 @@ export async function transcribePieces(
     });
   const existingSegments = (options?.existingSegments ?? []).filter((s) => !s.is_silence_gap);
 
-  const language = options?.language ?? "mixed";
-  const scriptPref = options?.scriptPreference ?? "auto";
+  const language = normalizeLanguageHint(options?.language);
+  const scriptPref = normalizeScriptPreference(options?.scriptPreference);
   const prompt = buildWhisperPrompt(options?.customVocabulary ?? [], language, scriptPref);
-  const languageHint = resolveLanguageHint(language);
+  const languageHint = resolveWhisperLanguageHint(language);
 
   const warnings: string[] = [];
   const notify = (msg: string) => {
@@ -556,30 +515,13 @@ export async function transcribePieces(
   // Sort chronologically
   collectedSegments.sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
 
-  // Script normalization across non-gap segments
+  // Script inspection across non-gap segments
   const speechText = collectedSegments
     .filter((s) => !s.is_silence_gap)
     .map((s) => s.text)
     .join(" ");
   const preStats = inspectScript(speechText);
-  if (preStats.arabicChars > 0) {
-    notify(
-      `Detected ${preStats.arabicChars} Perso-Arabic script characters in ASR output; check language/script settings.`
-    );
-  }
-
-  let targetMode: string = scriptPref;
-  if (scriptPref === "auto") {
-    const total = preStats.devanagariChars + preStats.latinChars;
-    if (total > 0 && preStats.devanagariChars > 0 && preStats.latinChars / total >= 0.8) {
-      targetMode = "roman";
-      notify("Mixed Devanagari/Roman detected with Roman dominant; normalized stray Devanagari to Roman.");
-    } else if (preStats.devanagariChars > 0) {
-      targetMode = "devanagari_plus_english";
-    } else {
-      targetMode = "roman";
-    }
-  }
+  const targetMode: string = scriptPref;
 
   const normalizedSegments: TranscriptSegment[] = [];
   for (let i = 0; i < collectedSegments.length; i++) {
@@ -588,10 +530,7 @@ export async function transcribePieces(
       normalizedSegments.push({ ...seg, index: i });
       continue;
     }
-    let txt = normalizeTextWhitespace(seg.text);
-    if (targetMode === "roman") {
-      txt = normalizeTextWhitespace(transliterateDevanagariToRoman(txt));
-    }
+    const txt = normalizeTextWhitespace(seg.text);
     if (!txt) continue;
     normalizedSegments.push({
       ...seg,
@@ -628,9 +567,8 @@ export async function transcribePieces(
     segments: normalizedSegments,
     fullText,
     scriptStats: {
-      devanagariChars: postStats.devanagariChars,
+      urduChars: postStats.urduChars,
       latinChars: postStats.latinChars,
-      arabicChars: postStats.arabicChars,
       detectedMode: preStats.mode,
       normalizedMode: targetMode,
     },

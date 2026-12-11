@@ -22,7 +22,7 @@ const PASS3_SYSTEM_PROMPT = [
   "You are a careful academic transcript editor performing context-adapted post-ASR correction.",
   "You receive a TARGET window of timestamped segments, NEIGHBORING context segments before/after, and the lecture's TECHNICAL TERMS list.",
   "Rules:",
-  "1. Fix likely ASR mis-hearings (e.g. 'contraindication' vs 'condensation', mis-transcribed Hindi-English technical terms) ONLY when the surrounding context strongly supports the fix.",
+  "1. Fix likely ASR mis-hearings (e.g. 'contraindication' vs 'condensation', mis-transcribed Urdu-English technical terms) ONLY when the surrounding context strongly supports the fix.",
   "2. Assign a confidence score between 0.0 and 1.0.",
   "3. NEVER guess or rewrite phrasing stylistically. If unsure, return confidence < 0.8 or leave the segment unchanged.",
   "4. Preserve exact meaning and never invent missing words.",

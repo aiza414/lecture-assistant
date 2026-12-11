@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   formatTimestamp,
+  normalizeLanguageHint,
+  normalizeScriptPreference,
   type DifficultyFilter,
   type LanguageHint,
   type PracticeQuestionsPayload,
@@ -258,9 +260,9 @@ export async function runAudioPipeline(
   onProgress?.(`[3/8] Context Pass 2: Transcribing speech pieces with Groq Whisper...`);
   const transcript = await transcribePieces(prepared.pieces, prepared.silenceGaps, settings, {
     checkpoint: ckpt,
-    language: options.language ?? "mixed",
+    language: normalizeLanguageHint(options.language),
     customVocabulary: termHints,
-    scriptPreference: options.scriptPreference ?? "auto",
+    scriptPreference: normalizeScriptPreference(options.scriptPreference),
     existingSegments: params?.existingSegments,
     quotaTracker: params?.quotaTracker,
     onQuotaPause: params?.onQuotaPause,

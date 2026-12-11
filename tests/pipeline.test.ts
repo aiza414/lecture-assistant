@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildTableOfContents,
   gradeQuiz,
+  normalizeLanguageHint,
+  normalizeScriptPreference,
   QuizPayloadSchema,
   type QuizPayload,
 } from "@lecture-assistant/shared";
@@ -21,12 +23,14 @@ import { chunkPlainText } from "../worker/src/chunker.js";
 import type { WorkerSettings } from "../worker/src/config.js";
 import { generateNotesMapReduce } from "../worker/src/notes.js";
 import {
+  buildWhisperPrompt,
   filterAndCleanGroqSegments,
+  inspectScript,
   isStandaloneHallucination,
   removeRepeatedLoops,
+  resolveWhisperLanguageHint,
   shouldDropWhisperSegment,
   transcribePieces,
-  transliterateDevanagariToRoman,
 } from "../worker/src/transcribe.js";
 import type { OpenRouterClient } from "../worker/src/llmClient.js";
 
@@ -173,10 +177,25 @@ describe("Whisper hallucination & quality filters", () => {
     expect(cleaned[0].flags).toContain("low_confidence_negation");
   });
 
-  it("transliterates Devanagari consistently to Roman", () => {
-    const roman = transliterateDevanagariToRoman("पदार्थ और mass");
-    expect(roman).not.toMatch(/[\u0900-\u097F]/);
-    expect(roman).toContain("mass");
+  it("inspects Urdu/English script and normalizes legacy language/script hints", () => {
+    expect(normalizeLanguageHint("hi")).toBe("mixed");
+    expect(normalizeLanguageHint("ur")).toBe("ur");
+    expect(normalizeLanguageHint("en")).toBe("en");
+    expect(normalizeScriptPreference("auto")).toBe("mixed");
+    expect(normalizeScriptPreference("roman")).toBe("english");
+    expect(normalizeScriptPreference("devanagari")).toBe("urdu");
+    expect(resolveWhisperLanguageHint("en")).toBe("en");
+    expect(resolveWhisperLanguageHint("ur")).toBe("ur");
+    expect(resolveWhisperLanguageHint("mixed")).toBe("ur");
+
+    const stats = inspectScript("مادہ اور mass");
+    expect(stats.urduChars).toBeGreaterThan(0);
+    expect(stats.latinChars).toBe(4);
+    expect(stats.mode).toBe("mixed");
+
+    const prompt = buildWhisperPrompt(["thermodynamics"], "mixed", "mixed");
+    expect(prompt).toContain("Urdu");
+    expect(prompt).toContain("thermodynamics");
   });
 });
 
