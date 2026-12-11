@@ -15,10 +15,10 @@
 - **Part B (Complete)**: Groq quota pacing (`worker/src/quota.ts`), `waiting_quota` job status, and UI fallback (`JobProgressPanel`, `/library`).
 - **Part C (Complete)**: Added `supabase/migrations/002_free_tier_and_quota.sql` (`media_path`, `media_deleted_at`, `waiting_quota` status, Urdu/English `lectures` constraints) and `waiting_quota` schema status.
 - **Part D (Complete)**: Switched language/script support from Hindi/Devanagari to Urdu/English (`ur`, `en`, `mixed`; `mixed`, `english`, `urdu`) with legacy normalization (`normalizeLanguageHint`, `normalizeScriptPreference`), updated Whisper/LLM prompts, Web UI selectors, and tests.
+- **Part E (Complete)**: Added `tests/freeTierAndQuota.test.ts` (quota pacing, cleanup, Urdu/English schema & normalization) and updated `.env.example` and `README.md` with migration 002, `MEDIA_RETENTION`, `GROQ_HOURLY_AUDIO_SEC`, `worker:cleanup`, and Urdu/English options.
 
 ## Next
 1. **User Action**: Run `supabase/migrations/002_free_tier_and_quota.sql` in the Supabase SQL Editor (and `supabase/schema.sql` if initializing a fresh DB).
-2. **Part E**: Update docs/tests if needed and run final verification (`npm test`, `npm run typecheck`, `npm run build`).
 
 ## Run Commands
 - `node test-keys.mjs`

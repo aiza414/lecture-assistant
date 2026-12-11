@@ -8,6 +8,7 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
 - **`worker/` (`@lecture-assistant/worker`)**: Local Node.js pipeline & Supabase polling worker (`ffmpeg` silence-aware chunking, Groq Whisper ASR, OpenRouter LLM map-reduce notes + glossary + quiz + verification, context adaptation, SSRF-safe URL router, document extraction, and dual local + Supabase checkpointing).
 - **`web/` (`@lecture-assistant/web`)**: Next.js 15 App Router + Tailwind CSS Web UI for submitting lectures (URL, file upload with optional 16 kHz mono WAV browser compression, pasted text, or local worker path), browsing the library, viewing notes/glossary/transcripts with KaTeX math rendering, taking gradable quizzes, and exporting Markdown.
 - **`supabase/schema.sql`**: PostgreSQL schema (`lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events`, `lecture_checkpoints`) with Row-Level Security (RLS) policies and private `lectures` storage bucket policies.
+- **`supabase/migrations/002_free_tier_and_quota.sql`**: Additive migration adding `media_path`/`media_deleted_at` retention columns, `waiting_quota` job status, and Urdu/English `language`/`script_preference` constraints.
 
 ## Prerequisites
 
@@ -34,12 +35,18 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
 3. **Initialize Supabase database & storage**:
    - Create a **private** Storage bucket named `lectures` in Supabase Storage.
    - Paste `supabase/schema.sql` into the Supabase SQL Editor and run it once.
+   - If upgrading an existing database, run `supabase/migrations/002_free_tier_and_quota.sql` once in the Supabase SQL Editor.
 
 ## Running Locally
 
-- **Start the background worker** (polls Supabase `jobs` table and resumes checkpoints on retry):
+- **Start the background worker** (polls Supabase `jobs` table, paces Groq Whisper calls under `GROQ_HOURLY_AUDIO_SEC` with `waiting_quota` resume, deletes completed bucket media when `MEDIA_RETENTION=delete`, and resumes checkpoints on retry):
   ```bash
   npm run worker
+  ```
+
+- **Clean up completed bucket files & old temp runs (> 7 days)**:
+  ```bash
+  npm run worker:cleanup
   ```
 
 - **Start the Next.js Web UI**:
@@ -47,9 +54,9 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
   npm run dev:web
   ```
 
-- **Run the CLI pipeline directly** (no Supabase required):
+- **Run the CLI pipeline directly** (no Supabase required; `--language mixed|en|ur`, `--script mixed|english|urdu`):
   ```bash
-  npm run cli -- --audio samples/Recording.m4a --title "States of Matter" --subject Science --language mixed
+  npm run cli -- --audio samples/Recording.m4a --title "States of Matter" --subject Science --language mixed --script mixed
   ```
 
 ## Verification
