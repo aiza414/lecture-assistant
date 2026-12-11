@@ -29,7 +29,13 @@ export type SegmentClassificationType = z.infer<typeof SegmentClassificationType
 export const InputTypeSchema = z.enum(["url", "upload", "text", "document", "local_path"]);
 export type InputType = z.infer<typeof InputTypeSchema>;
 
-export const JobStatusSchema = z.enum(["queued", "running", "completed", "failed"]);
+export const JobStatusSchema = z.enum([
+  "queued",
+  "running",
+  "waiting_quota",
+  "completed",
+  "failed",
+]);
 export type JobStatus = z.infer<typeof JobStatusSchema>;
 
 export const VerificationStatusSchema = z.enum(["completed", "skipped", "failed"]);
