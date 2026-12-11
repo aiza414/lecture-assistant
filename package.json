@@ -15,6 +15,7 @@
     "build": "npm run build:shared && npm run build:worker && npm --workspace=web run build",
     "cli": "npm --workspace=worker run cli --",
     "worker": "npm --workspace=worker run start",
+    "worker:cleanup": "npm --workspace=worker run cleanup",
     "dev:web": "npm --workspace=web run dev",
     "test": "vitest run",
     "typecheck": "npm run build:shared && npm --workspace=shared run typecheck && npm --workspace=worker run typecheck && npm --workspace=web run typecheck"

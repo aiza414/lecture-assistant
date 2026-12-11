@@ -46,6 +46,7 @@ function createTestSettings(workDir: string): WorkerSettings {
     silenceMinDurationSec: 0.7,
     longGapThresholdSec: 20,
     workDir,
+    mediaRetention: "delete",
   };
 }
 

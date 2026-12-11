@@ -33,6 +33,7 @@ export interface WorkerSettings {
   silenceMinDurationSec: number;
   longGapThresholdSec: number;
   workDir: string;
+  mediaRetention: "delete" | "keep";
 }
 
 let dotenvLoaded = false;
@@ -59,5 +60,9 @@ export function loadSettings(envPath?: string): WorkerSettings {
     silenceMinDurationSec: Number(process.env.SILENCE_MIN_DURATION_SEC ?? "0.7"),
     longGapThresholdSec: Number(process.env.LONG_GAP_THRESHOLD_SEC ?? "20"),
     workDir: path.resolve(repoRoot, process.env.LECTURE_WORK_DIR ?? "tmp/runs"),
+    mediaRetention:
+      (process.env.MEDIA_RETENTION ?? "delete").trim().toLowerCase() === "keep"
+        ? "keep"
+        : "delete",
   };
 }

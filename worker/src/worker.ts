@@ -9,6 +9,7 @@ import {
   type ScriptPreference,
 } from "@lecture-assistant/shared";
 import { SUPPORTED_AUDIO_VIDEO_EXTENSIONS } from "./audio.js";
+import { deleteCompletedLectureBucketFile } from "./cleanup.js";
 import { loadSettings, type WorkerSettings } from "./config.js";
 import {
   runAudioPipeline,
@@ -39,6 +40,8 @@ export interface LectureRow {
   input_type: InputType;
   source_url: string | null;
   storage_path: string | null;
+  media_path?: string | null;
+  media_deleted_at?: string | null;
   local_path: string | null;
   raw_text: string | null;
   technical_terms: string[] | null;
@@ -180,14 +183,15 @@ export async function processJob(
         checkpoint: ckpt,
       });
     } else if (lecture.input_type === "upload" || lecture.input_type === "document") {
-      if (!lecture.storage_path) {
+      const bucketPath = lecture.storage_path || lecture.media_path;
+      if (!bucketPath) {
         throw new Error(`Lecture input_type is '${lecture.input_type}' but storage_path is empty.`);
       }
       const inputDir = path.join(runDir, "input");
-      const localDownloaded = path.join(inputDir, path.basename(lecture.storage_path));
+      const localDownloaded = path.join(inputDir, path.basename(bucketPath));
       const filePath = fs.existsSync(localDownloaded)
         ? localDownloaded
-        : await downloadFromStorage(supabase, settings.supabaseBucket, lecture.storage_path, inputDir);
+        : await downloadFromStorage(supabase, settings.supabaseBucket, bucketPath, inputDir);
 
       if (isMediaExtension(filePath)) {
         output = await runAudioPipeline(filePath, {
@@ -318,9 +322,17 @@ export async function processJob(
     });
     await recordJobEvent(supabase, job.id, lecture.id, "completed", "Lecture processing completed.");
 
+    if (settings.mediaRetention === "delete") {
+      await deleteCompletedLectureBucketFile(supabase, settings.supabaseBucket, lecture);
+      if (fs.existsSync(runDir)) {
+        fs.rmSync(runDir, { recursive: true, force: true });
+      }
+    }
+
     return output;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    console.error("FULL ERROR:", err, "\nCAUSE:", (err as any)?.cause);
     console.error(`[Job ${job.id}] Failed: ${errMsg}`);
     await recordJobEvent(supabase, job.id, lecture.id, "failed", errMsg, "error");
     await updateJobStatus(supabase, job.id, {

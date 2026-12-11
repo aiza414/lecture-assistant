@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -20,22 +20,25 @@ import {
 } from "@lecture-assistant/shared";
 import { SupabaseNotice } from "@/components/SupabaseNotice";
 import { compressMediaToAudioOnlyFile } from "@/lib/audioCompress";
-import { getSupabaseClient, isSupabaseConfigured, LECTURES_BUCKET } from "@/lib/supabase";
+import {
+  BUCKET_WARN_BYTES,
+  estimateBucketUsageBytes,
+  getSupabaseClient,
+  isSupabaseConfigured,
+  LECTURES_BUCKET,
+  MAX_BROWSER_UPLOAD_BYTES,
+} from "@/lib/supabase";
 
 type SourceTab = "url" | "upload" | "text" | "local_path";
 
-const MEDIA_EXTENSIONS = new Set([
+const AUDIO_UPLOAD_EXTENSIONS = new Set([
   ".mp3",
-  ".mp4",
   ".m4a",
   ".wav",
   ".webm",
   ".ogg",
   ".flac",
   ".aac",
-  ".mkv",
-  ".mov",
-  ".avi",
 ]);
 
 function getExtension(name: string): string {
@@ -75,6 +78,31 @@ export default function HomePage() {
   const [submitting, setSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [bucketWarning, setBucketWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (tab !== "upload" || !configured) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const bytes = await estimateBucketUsageBytes(getSupabaseClient(), LECTURES_BUCKET);
+        if (!cancelled && bytes >= BUCKET_WARN_BYTES) {
+          setBucketWarning(
+            `Storage warning: "${LECTURES_BUCKET}" bucket is using ~${(bytes / (1024 * 1024)).toFixed(
+              0
+            )} MB (above 800 MB of the 1 GB Supabase free tier). Consider using the Local Path option or cleaning completed lectures.`
+          );
+        } else if (!cancelled) {
+          setBucketWarning(null);
+        }
+      } catch {
+        // Ignore non-fatal bucket estimation errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, configured]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -119,27 +147,47 @@ export default function HomePage() {
         }
       } else if (tab === "upload") {
         if (!selectedFile) {
-          throw new Error("Please choose an audio, video, or document file to upload.");
+          throw new Error("Please choose an audio file to upload.");
         }
         const ext = getExtension(selectedFile.name);
-        const isMedia = MEDIA_EXTENSIONS.has(ext);
-        inputType = isMedia ? "upload" : "document";
+        if (!AUDIO_UPLOAD_EXTENSIONS.has(ext)) {
+          throw new Error(
+            "Browser uploads support audio only (max 45 MB). Please use the Local Path option instead."
+          );
+        }
+        inputType = "upload";
 
         let fileToUpload = selectedFile;
-        if (isMedia && compressAudio) {
+        if (compressAudio) {
           setStatusMessage("Compressing audio in browser (16 kHz mono WAV)...");
           try {
             fileToUpload = await compressMediaToAudioOnlyFile(selectedFile);
           } catch {
-            // Fall back to original file if browser cannot decode codec (e.g., certain MKV/AVI containers)
+            // Fall back to original file if browser cannot decode codec
             fileToUpload = selectedFile;
           }
         }
 
-        if (fileToUpload.size > 49 * 1024 * 1024) {
+        if (fileToUpload.size > MAX_BROWSER_UPLOAD_BYTES) {
           throw new Error(
-            `File is ${(fileToUpload.size / (1024 * 1024)).toFixed(1)} MB, which exceeds Supabase free-tier ~50 MB upload limit. Use the Local Worker Path tab instead.`
+            `File is ${(fileToUpload.size / (1024 * 1024)).toFixed(
+              1
+            )} MB (max 45 MB for browser uploads). Please use the Local Path option instead.`
           );
+        }
+
+        try {
+          const usedBytes = await estimateBucketUsageBytes(supabase, LECTURES_BUCKET);
+          if (usedBytes >= BUCKET_WARN_BYTES) {
+            setBucketWarning(
+              `Storage warning: "${LECTURES_BUCKET}" bucket is using ~${(
+                usedBytes /
+                (1024 * 1024)
+              ).toFixed(0)} MB (above 800 MB of the 1 GB Supabase free tier).`
+            );
+          }
+        } catch {
+          // Non-fatal
         }
 
         storagePath = `${lectureId}/${sanitizeFilename(fileToUpload.name)}`;
@@ -294,13 +342,18 @@ export default function HomePage() {
 
         {tab === "upload" && (
           <div className="space-y-3">
+            {bucketWarning && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                {bucketWarning}
+              </div>
+            )}
             <label htmlFor="file-upload" className="block text-sm font-medium text-slate-800">
-              Audio, Video, or Document (PDF / DOCX / PPTX / TXT / MD)
+              Audio Upload (secondary path — max 45 MB)
             </label>
             <input
               id="file-upload"
               type="file"
-              accept=".mp3,.mp4,.m4a,.wav,.webm,.ogg,.flac,.aac,.mkv,.mov,.avi,.pdf,.docx,.pptx,.txt,.md"
+              accept=".mp3,.m4a,.wav,.webm,.ogg,.flac,.aac"
               onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
               className="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-sm text-slate-700 file:mr-4 file:rounded-md file:border-0 file:bg-blue-600 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-blue-700"
             />
@@ -310,6 +363,12 @@ export default function HomePage() {
                 {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB)
               </p>
             )}
+            {selectedFile && selectedFile.size > MAX_BROWSER_UPLOAD_BYTES && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                This file exceeds the 45 MB browser upload limit. Please use the{" "}
+                <strong>Local Path</strong> option instead (or enable compression if it compresses under 45 MB).
+              </div>
+            )}
             <label className="flex items-center gap-2 text-xs text-slate-700">
               <input
                 type="checkbox"
@@ -318,7 +377,7 @@ export default function HomePage() {
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
               />
               <span>
-                Compress audio/video to 16 kHz mono WAV in browser before upload (keeps uploads under Supabase 50 MB limit)
+                Compress audio to 16 kHz mono WAV in browser before upload (keeps uploads under 45 MB limit)
               </span>
             </label>
           </div>
