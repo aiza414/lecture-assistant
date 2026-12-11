@@ -22,7 +22,8 @@ import { resolveUrlInput, type VideoExtractor } from "./inputRouter.js";
 import { OpenRouterClient } from "./llmClient.js";
 import { generateNotesMapReduce, type NotesBundle } from "./notes.js";
 import { generatePracticeQuestions, generateQuiz } from "./quiz.js";
-import { transcribePieces, type TranscriptResult } from "./transcribe.js";
+import type { GroqQuotaTracker } from "./quota.js";
+import { transcribePieces, type QuotaPauseInfo, type TranscriptResult } from "./transcribe.js";
 import { verifyGroundingInBatches } from "./verify.js";
 
 export interface PipelineOptions {
@@ -205,6 +206,11 @@ export async function runAudioPipeline(
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
     checkpoint?: CheckpointAdapter;
+    existingSegments?: TranscriptSegment[];
+    quotaTracker?: GroqQuotaTracker;
+    onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
+    onQuotaResume?: () => Promise<void> | void;
+    onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
   }
 ): Promise<PipelineOutput> {
   const settings = params?.settings ?? loadSettings();
@@ -255,6 +261,11 @@ export async function runAudioPipeline(
     language: options.language ?? "mixed",
     customVocabulary: termHints,
     scriptPreference: options.scriptPreference ?? "auto",
+    existingSegments: params?.existingSegments,
+    quotaTracker: params?.quotaTracker,
+    onQuotaPause: params?.onQuotaPause,
+    onQuotaResume: params?.onQuotaResume,
+    onPieceSaved: params?.onPieceSaved,
     onNotice: (msg) => {
       notices.push(msg);
       onProgress?.(`[NOTICE] ${msg}`);
@@ -458,6 +469,11 @@ export async function runUrlPipeline(
     onProgress?: (msg: string) => void;
     checkpoint?: CheckpointAdapter;
     videoExtractor?: VideoExtractor;
+    existingSegments?: TranscriptSegment[];
+    quotaTracker?: GroqQuotaTracker;
+    onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
+    onQuotaResume?: () => Promise<void> | void;
+    onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
   }
 ): Promise<PipelineOutput> {
   const settings = params?.settings ?? loadSettings();
@@ -481,6 +497,11 @@ export async function runUrlPipeline(
       options: { ...options, runId },
       onProgress: params?.onProgress,
       checkpoint: ckpt,
+      existingSegments: params?.existingSegments,
+      quotaTracker: params?.quotaTracker,
+      onQuotaPause: params?.onQuotaPause,
+      onQuotaResume: params?.onQuotaResume,
+      onPieceSaved: params?.onPieceSaved,
     });
   }
 

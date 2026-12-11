@@ -113,7 +113,7 @@ export default function LectureDetailPage() {
   }, [fetchAll]);
 
   useEffect(() => {
-    if (!latestJob || (latestJob.status !== "queued" && latestJob.status !== "running")) {
+    if (!latestJob || latestJob.status === "completed" || latestJob.status === "failed") {
       return;
     }
     const timer = setInterval(() => {

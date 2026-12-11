@@ -36,13 +36,16 @@ export interface LectureRow {
 export interface JobRow {
   id: string;
   lecture_id: string;
-  status: JobStatus;
+  status: JobStatus | string;
   current_step: string;
   progress_pct: number;
   options: {
     num_questions?: number;
     difficulty?: string;
     topic?: string;
+  } | null;
+  checkpoint_state?: {
+    resume_at?: string;
   } | null;
   error_message: string | null;
   attempts: number;
@@ -59,6 +62,10 @@ export interface JobEventRow {
   step: string;
   level: "info" | "notice" | "error";
   message: string;
+  metadata?: {
+    resume_at?: string;
+    eta_hhmm?: string;
+  } | null;
   created_at: string;
 }
 

@@ -7,6 +7,7 @@ import {
   type InputType,
   type LanguageHint,
   type ScriptPreference,
+  type TranscriptSegment,
 } from "@lecture-assistant/shared";
 import { SUPPORTED_AUDIO_VIDEO_EXTENSIONS } from "./audio.js";
 import { deleteCompletedLectureBucketFile } from "./cleanup.js";
@@ -19,15 +20,17 @@ import {
   type PipelineOptions,
   type PipelineOutput,
 } from "./pipeline.js";
+import { formatEtaHHMM, GroqQuotaTracker } from "./quota.js";
 import { SupabaseCheckpointStore } from "./supabaseCheckpoint.js";
 
 export interface JobRow {
   id: string;
   lecture_id: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "waiting_quota" | "completed" | "failed" | string;
   current_step: string;
   progress_pct: number;
   options: Record<string, unknown> | null;
+  checkpoint_state?: { resume_at?: string } | null;
   attempts: number;
 }
 
@@ -70,7 +73,8 @@ async function recordJobEvent(
   lectureId: string,
   step: string,
   message: string,
-  level: "info" | "notice" | "error" = "info"
+  level: "info" | "notice" | "error" = "info",
+  metadata?: Record<string, unknown>
 ): Promise<void> {
   await supabase.from("job_events").insert({
     job_id: jobId,
@@ -78,6 +82,7 @@ async function recordJobEvent(
     step,
     level,
     message,
+    ...(metadata ? { metadata } : {}),
   });
 }
 
@@ -117,7 +122,8 @@ function isMediaExtension(filePath: string): boolean {
 export async function processJob(
   supabase: SupabaseClient,
   job: JobRow,
-  settings: WorkerSettings
+  settings: WorkerSettings,
+  quotaTracker?: GroqQuotaTracker
 ): Promise<PipelineOutput> {
   const { data: lectureData, error: lectureErr } = await supabase
     .from("lectures")
@@ -172,6 +178,97 @@ export async function processJob(
   });
   await recordJobEvent(supabase, job.id, lecture.id, "starting", `Worker claimed job (attempt ${(job.attempts ?? 0) + 1}).`);
 
+  const tracker =
+    quotaTracker ??
+    new GroqQuotaTracker({
+      hourlyLimitSec: settings.groqHourlyAudioSec,
+      persistPath: path.join(settings.workDir, "groq_quota_usage.json"),
+    });
+
+  const { data: savedSegData } = await supabase
+    .from("transcript_segments")
+    .select("*")
+    .eq("lecture_id", lecture.id)
+    .order("segment_index", { ascending: true });
+
+  const existingSegments: TranscriptSegment[] = ((savedSegData ?? []) as Array<Record<string, unknown>>).map(
+    (row, idx) => ({
+      index: Number(row.segment_index ?? idx),
+      start_sec: Number(row.start_sec ?? 0),
+      end_sec: Number(row.end_sec ?? 0),
+      text: String(row.text ?? ""),
+      original_text: typeof row.original_text === "string" ? row.original_text : undefined,
+      correction_confidence:
+        typeof row.correction_confidence === "number" ? row.correction_confidence : undefined,
+      classification: (row.classification as TranscriptSegment["classification"]) ?? "lecture_content",
+      is_important_callout: Boolean(row.is_important_callout),
+      flags: Array.isArray(row.flags) ? (row.flags as string[]) : [],
+      is_silence_gap: Boolean(row.is_silence_gap),
+      whisper_model: typeof row.whisper_model === "string" ? row.whisper_model : undefined,
+    })
+  );
+
+  const onPieceSaved = async (pieceSegments: TranscriptSegment[], pieceIndex: number) => {
+    const batch = pieceSegments.map((s, localIdx) => ({
+      lecture_id: lecture.id,
+      segment_index: pieceIndex * 1000 + localIdx,
+      start_sec: s.start_sec,
+      end_sec: s.end_sec,
+      text: s.text,
+      original_text: s.original_text ?? s.text,
+      correction_confidence: s.correction_confidence ?? null,
+      classification: s.classification,
+      is_important_callout: s.is_important_callout,
+      flags: s.flags,
+      is_silence_gap: s.is_silence_gap,
+      whisper_model: s.whisper_model ?? null,
+    }));
+    const { error } = await supabase
+      .from("transcript_segments")
+      .upsert(batch, { onConflict: "lecture_id,segment_index" });
+    if (error) {
+      console.warn(`[Job ${job.id}] Warning saving piece ${pieceIndex} segments: ${error.message}`);
+    }
+  };
+
+  const onQuotaPause = async ({ resumeAt, reason }: { resumeAt: Date; reason: string }) => {
+    const etaHHMM = formatEtaHHMM(resumeAt);
+    const resumeIso = resumeAt.toISOString();
+    const message = `Waiting for quota, resumes at ${etaHHMM} (${reason}).`;
+    await updateJobStatus(supabase, job.id, {
+      status: "waiting_quota",
+      current_step: `waiting_quota:${resumeIso}`,
+      checkpoint_state: { resume_at: resumeIso },
+    });
+    await recordJobEvent(supabase, job.id, lecture.id, "waiting_quota", message, "notice", {
+      resume_at: resumeIso,
+      eta_hhmm: etaHHMM,
+    });
+  };
+
+  const onQuotaResume = async () => {
+    await updateJobStatus(supabase, job.id, {
+      status: "running",
+      current_step: "resuming_transcription",
+      checkpoint_state: {},
+    });
+    await recordJobEvent(
+      supabase,
+      job.id,
+      lecture.id,
+      "running",
+      "Groq quota window reset; resuming transcription."
+    );
+  };
+
+  const quotaCallbacks = {
+    existingSegments,
+    quotaTracker: tracker,
+    onQuotaPause,
+    onQuotaResume,
+    onPieceSaved,
+  };
+
   try {
     let output: PipelineOutput;
     if (lecture.input_type === "url") {
@@ -181,6 +278,7 @@ export async function processJob(
         options: pipelineOpts,
         onProgress,
         checkpoint: ckpt,
+        ...quotaCallbacks,
       });
     } else if (lecture.input_type === "upload" || lecture.input_type === "document") {
       const bucketPath = lecture.storage_path || lecture.media_path;
@@ -199,6 +297,7 @@ export async function processJob(
           options: pipelineOpts,
           onProgress,
           checkpoint: ckpt,
+          ...quotaCallbacks,
         });
       } else {
         output = await runDocumentPipeline(filePath, {
@@ -221,6 +320,7 @@ export async function processJob(
           options: pipelineOpts,
           onProgress,
           checkpoint: ckpt,
+          ...quotaCallbacks,
         });
       } else {
         output = await runDocumentPipeline(lecture.local_path, {
@@ -271,6 +371,11 @@ export async function processJob(
           .upsert(batch, { onConflict: "lecture_id,segment_index" });
         if (error) throw new Error(`Failed saving transcript_segments: ${error.message}`);
       }
+      await supabase
+        .from("transcript_segments")
+        .delete()
+        .eq("lecture_id", lecture.id)
+        .gte("segment_index", segRows.length);
     }
 
     // Persist notes + glossary + verification report
@@ -344,13 +449,17 @@ export async function processJob(
   }
 }
 
-export async function pollOnce(supabase: SupabaseClient, settings: WorkerSettings): Promise<boolean> {
+export async function pollOnce(
+  supabase: SupabaseClient,
+  settings: WorkerSettings,
+  quotaTracker?: GroqQuotaTracker
+): Promise<boolean> {
   const { data: queuedJobs, error } = await supabase
     .from("jobs")
     .select("*")
-    .eq("status", "queued")
+    .in("status", ["queued", "waiting_quota"])
     .order("created_at", { ascending: true })
-    .limit(1);
+    .limit(10);
 
   if (error) {
     console.error(`[Worker] Poll error: ${error.message}`);
@@ -361,9 +470,21 @@ export async function pollOnce(supabase: SupabaseClient, settings: WorkerSetting
     return false;
   }
 
-  const job = queuedJobs[0] as JobRow;
+  const now = Date.now();
+  const readyJob = (queuedJobs as JobRow[]).find((j) => {
+    if (j.status !== "waiting_quota") return true;
+    const resumeIso = j.checkpoint_state?.resume_at;
+    if (!resumeIso) return true;
+    const resumeMs = Date.parse(resumeIso);
+    return !Number.isFinite(resumeMs) || resumeMs <= now;
+  });
+
+  if (!readyJob) {
+    return false;
+  }
+
   try {
-    await processJob(supabase, job, settings);
+    await processJob(supabase, readyJob, settings, quotaTracker);
   } catch {
     // Error already recorded on job row and job_events
   }
@@ -381,6 +502,11 @@ async function main(): Promise<void> {
     auth: { persistSession: false },
   });
 
+  const quotaTracker = new GroqQuotaTracker({
+    hourlyLimitSec: settings.groqHourlyAudioSec,
+    persistPath: path.join(settings.workDir, "groq_quota_usage.json"),
+  });
+
   console.log(`Lecture Assistant worker started. Polling Supabase every 4s (bucket='${settings.supabaseBucket}')...`);
   let stopping = false;
   process.on("SIGINT", () => {
@@ -389,7 +515,7 @@ async function main(): Promise<void> {
   });
 
   while (!stopping) {
-    const worked = await pollOnce(supabase, settings);
+    const worked = await pollOnce(supabase, settings, quotaTracker);
     if (!worked && !stopping) {
       await sleep(4000);
     }

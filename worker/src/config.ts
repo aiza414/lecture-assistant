@@ -34,6 +34,7 @@ export interface WorkerSettings {
   longGapThresholdSec: number;
   workDir: string;
   mediaRetention: "delete" | "keep";
+  groqHourlyAudioSec: number;
 }
 
 let dotenvLoaded = false;
@@ -64,5 +65,6 @@ export function loadSettings(envPath?: string): WorkerSettings {
       (process.env.MEDIA_RETENTION ?? "delete").trim().toLowerCase() === "keep"
         ? "keep"
         : "delete",
+    groqHourlyAudioSec: Number(process.env.GROQ_HOURLY_AUDIO_SEC ?? "7200"),
   };
 }

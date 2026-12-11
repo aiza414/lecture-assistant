@@ -47,6 +47,7 @@ function createTestSettings(workDir: string): WorkerSettings {
     longGapThresholdSec: 20,
     workDir,
     mediaRetention: "delete",
+    groqHourlyAudioSec: 7200,
   };
 }
 

@@ -26,6 +26,7 @@ interface LibraryEntry {
 const STATUS_BADGES: Record<string, { label: string; classes: string }> = {
   completed: { label: "Completed", classes: "bg-emerald-50 text-emerald-700 border-emerald-200" },
   running: { label: "Processing", classes: "bg-blue-50 text-blue-700 border-blue-200" },
+  waiting_quota: { label: "Waiting Quota", classes: "bg-amber-50 text-amber-700 border-amber-200" },
   queued: { label: "Queued", classes: "bg-amber-50 text-amber-700 border-amber-200" },
   failed: { label: "Failed", classes: "bg-red-50 text-red-700 border-red-200" },
 };
@@ -79,7 +80,13 @@ export default function LibraryPage() {
   }, [loadLectures]);
 
   const hasActiveJobs = useMemo(
-    () => entries.some((e) => e.latestJob?.status === "queued" || e.latestJob?.status === "running"),
+    () =>
+      entries.some(
+        (e) =>
+          Boolean(e.latestJob) &&
+          e.latestJob?.status !== "completed" &&
+          e.latestJob?.status !== "failed"
+      ),
     [entries]
   );
 
@@ -235,7 +242,7 @@ export default function LibraryPage() {
         <div className="grid gap-4 sm:grid-cols-2">
           {filteredEntries.map(({ lecture, latestJob }) => {
             const status = latestJob?.status ?? "queued";
-            const badge = STATUS_BADGES[status] ?? STATUS_BADGES.queued;
+            const badge = STATUS_BADGES[status] ?? STATUS_BADGES.running;
             const isBusy = busyId === lecture.id;
 
             return (
@@ -260,8 +267,13 @@ export default function LibraryPage() {
                       className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${badge.classes}`}
                     >
                       {status === "completed" && <CheckCircle2 className="h-3.5 w-3.5" />}
-                      {status === "running" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      {status === "queued" && <Clock className="h-3.5 w-3.5" />}
+                      {status !== "completed" &&
+                        status !== "queued" &&
+                        status !== "waiting_quota" &&
+                        status !== "failed" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      {(status === "queued" || status === "waiting_quota") && (
+                        <Clock className="h-3.5 w-3.5" />
+                      )}
                       {status === "failed" && <AlertCircle className="h-3.5 w-3.5" />}
                       <span>{badge.label}</span>
                     </span>
@@ -279,7 +291,7 @@ export default function LibraryPage() {
                     )}
                   </div>
 
-                  {latestJob && (status === "running" || status === "queued") && (
+                  {latestJob && status !== "completed" && status !== "failed" && (
                     <div className="space-y-1">
                       <div className="flex justify-between text-xs text-slate-600">
                         <span className="truncate">{latestJob.current_step}</span>

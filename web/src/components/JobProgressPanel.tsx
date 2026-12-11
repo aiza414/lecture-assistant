@@ -10,6 +10,61 @@ interface JobProgressPanelProps {
   onRetry: () => void;
 }
 
+function formatEtaTime(isoOrDate: string): string | null {
+  const parsed = new Date(isoOrDate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const hh = String(parsed.getHours()).padStart(2, "0");
+  const mm = String(parsed.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function getJobStatusDisplay(
+  job: JobRow,
+  events: JobEventRow[] = []
+): {
+  kind: "queued" | "waiting_quota" | "completed" | "failed" | "processing";
+  title: string;
+} {
+  if (job.status === "completed") {
+    return { kind: "completed", title: "Study pack ready" };
+  }
+  if (job.status === "failed") {
+    return { kind: "failed", title: "Processing failed (checkpoints saved)" };
+  }
+  if (job.status === "queued") {
+    return { kind: "queued", title: "Queued for local worker..." };
+  }
+  if (job.status === "waiting_quota") {
+    let eta: string | null = null;
+    if (job.checkpoint_state?.resume_at) {
+      eta = formatEtaTime(job.checkpoint_state.resume_at);
+    }
+    if (!eta && job.current_step.startsWith("waiting_quota:")) {
+      eta = formatEtaTime(job.current_step.slice("waiting_quota:".length));
+    }
+    if (!eta) {
+      const quotaEv = [...events].reverse().find((ev) => ev.step === "waiting_quota");
+      if (quotaEv?.metadata?.eta_hhmm) {
+        eta = quotaEv.metadata.eta_hhmm;
+      } else if (quotaEv?.metadata?.resume_at) {
+        eta = formatEtaTime(quotaEv.metadata.resume_at);
+      } else if (quotaEv?.message) {
+        const m = quotaEv.message.match(/resumes at (\d{2}:\d{2})/i);
+        if (m) eta = m[1];
+      }
+    }
+    return {
+      kind: "waiting_quota",
+      title: eta ? `Waiting for quota, resumes at ${eta}` : "Waiting for quota, resumes soon",
+    };
+  }
+  // Treat "running" and any unknown status as "processing" instead of crashing
+  return {
+    kind: "processing",
+    title: job.current_step ? `Processing: ${job.current_step}` : "Processing",
+  };
+}
+
 export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgressPanelProps) {
   if (!job) {
     return (
@@ -19,26 +74,24 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
     );
   }
 
-  const isRunning = job.status === "running" || job.status === "queued";
-  const isFailed = job.status === "failed";
-  const isDone = job.status === "completed";
+  const display = getJobStatusDisplay(job, events);
+  const isProcessing = display.kind === "processing" || display.kind === "queued";
+  const isWaitingQuota = display.kind === "waiting_quota";
+  const isFailed = display.kind === "failed";
+  const isDone = display.kind === "completed";
 
   return (
     <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2.5">
-          {isRunning && (
+          {isProcessing && (
             <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
           )}
+          {isWaitingQuota && <Clock className="h-5 w-5 text-amber-600" />}
           {isDone && <CheckCircle2 className="h-5 w-5 text-emerald-600" />}
           {isFailed && <AlertCircle className="h-5 w-5 text-red-600" />}
           <div>
-            <div className="text-sm font-semibold text-slate-900">
-              {job.status === "queued" && "Queued for local worker..."}
-              {job.status === "running" && `Processing: ${job.current_step}`}
-              {job.status === "completed" && "Study pack ready"}
-              {job.status === "failed" && "Processing failed (checkpoints saved)"}
-            </div>
+            <div className="text-sm font-semibold text-slate-900">{display.title}</div>
             <div className="text-xs text-slate-500">
               Attempt #{Math.max(1, job.attempts)} · Progress: {job.progress_pct}%
             </div>
@@ -61,13 +114,20 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
       <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
         <div
           className={`h-full rounded-full transition-all duration-300 ${
-            isFailed ? "bg-red-500" : isDone ? "bg-emerald-500" : "bg-blue-600"
+            isFailed ? "bg-red-500" : isDone ? "bg-emerald-500" : isWaitingQuota ? "bg-amber-500" : "bg-blue-600"
           }`}
-          style={{ width: `${Math.max(isRunning ? 4 : 0, job.progress_pct)}%` }}
+          style={{ width: `${Math.max(isProcessing || isWaitingQuota ? 4 : 0, job.progress_pct)}%` }}
         />
       </div>
 
-      {job.status === "queued" && (
+      {isWaitingQuota && (
+        <div className="flex items-center gap-2 rounded-lg bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+          <Clock className="h-4 w-4 shrink-0" />
+          <span>{display.title}. Saved segments are checkpointed and will resume automatically.</span>
+        </div>
+      )}
+
+      {display.kind === "queued" && (
         <div className="flex items-center gap-2 rounded-lg bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
           <Clock className="h-4 w-4 shrink-0" />
           <span>

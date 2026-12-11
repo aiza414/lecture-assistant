@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import Groq from "groq-sdk";
 import {
   formatTimestamp,
@@ -9,6 +10,12 @@ import {
 import type { AudioPiece, SilenceGap } from "./audio.js";
 import type { CheckpointAdapter } from "./checkpoint.js";
 import type { WorkerSettings } from "./config.js";
+import {
+  formatEtaHHMM,
+  GroqQuotaTracker,
+  isRateLimitError,
+  parseRetryAfterMs,
+} from "./quota.js";
 
 export const GROQ_PRIMARY_WHISPER_MODEL = "whisper-large-v3";
 export const GROQ_FALLBACK_WHISPER_MODEL = "whisper-large-v3-turbo";
@@ -330,6 +337,11 @@ function resolveLanguageHint(language: LanguageHint): "en" | "hi" | undefined {
   return undefined;
 }
 
+export interface QuotaPauseInfo {
+  resumeAt: Date;
+  reason: string;
+}
+
 export async function transcribePieces(
   pieces: AudioPiece[],
   silenceGaps: SilenceGap[],
@@ -340,6 +352,14 @@ export async function transcribePieces(
     customVocabulary?: string[];
     scriptPreference?: ScriptPreference;
     onNotice?: (msg: string) => void;
+    existingSegments?: TranscriptSegment[];
+    quotaTracker?: GroqQuotaTracker;
+    onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
+    onQuotaResume?: () => Promise<void> | void;
+    onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
+    groqClient?: Groq;
+    nowFn?: () => number;
+    sleepFn?: (ms: number) => Promise<void>;
   }
 ): Promise<TranscriptResult> {
   const ckpt = options?.checkpoint;
@@ -347,6 +367,16 @@ export async function transcribePieces(
     const cached = await ckpt.loadJson<TranscriptResult>("transcript.json");
     if (cached) return cached;
   }
+
+  const nowFn = options?.nowFn ?? (() => Date.now());
+  const sleepFn = options?.sleepFn ?? sleep;
+  const quotaTracker =
+    options?.quotaTracker ??
+    new GroqQuotaTracker({
+      hourlyLimitSec: settings.groqHourlyAudioSec,
+      persistPath: path.join(settings.workDir, "groq_quota_usage.json"),
+    });
+  const existingSegments = (options?.existingSegments ?? []).filter((s) => !s.is_silence_gap);
 
   const language = options?.language ?? "mixed";
   const scriptPref = options?.scriptPreference ?? "auto";
@@ -365,10 +395,20 @@ export async function transcribePieces(
   const collectedSegments: TranscriptSegment[] = [];
 
   if (pieces.length > 0) {
-    if (!settings.groqApiKey) {
+    if (!options?.groqClient && !settings.groqApiKey) {
       throw new TranscriptionError("GROQ_API_KEY is missing in environment.");
     }
-    const groq = new Groq({ apiKey: settings.groqApiKey, timeout: 180_000 });
+    const groq =
+      options?.groqClient ?? new Groq({ apiKey: settings.groqApiKey, timeout: 180_000 });
+
+    const pauseForQuota = async (waitMs: number, reason: string) => {
+      const clampedMs = Math.max(1000, waitMs);
+      const resumeAt = new Date(nowFn() + clampedMs);
+      notify(`Waiting for quota, resumes at ${formatEtaHHMM(resumeAt)} (${reason}).`);
+      await options?.onQuotaPause?.({ resumeAt, reason });
+      await sleepFn(clampedMs);
+      await options?.onQuotaResume?.();
+    };
 
     for (const piece of pieces) {
       const ckptKey = `transcript_pieces/${String(piece.index).padStart(4, "0")}.json`;
@@ -386,29 +426,63 @@ export async function transcribePieces(
         }
       }
 
+      // Never re-send segments already saved in transcript_segments
+      const savedForPiece = existingSegments.filter(
+        (s) => s.start_sec >= piece.startSec - 0.15 && s.end_sec <= piece.endSec + 0.25
+      );
+      if (savedForPiece.length > 0) {
+        for (const s of savedForPiece) {
+          if (s.whisper_model) modelsUsedSet.add(s.whisper_model);
+        }
+        collectedSegments.push(...savedForPiece);
+        if (ckpt) {
+          await ckpt.saveJson(ckptKey, {
+            pieceIndex: piece.index,
+            model: savedForPiece[0]?.whisper_model ?? GROQ_PRIMARY_WHISPER_MODEL,
+            fallbackUsed: false,
+            segments: savedForPiece,
+          });
+        }
+        continue;
+      }
+
+      const pieceDurSec = Math.max(0.1, piece.endSec - piece.startSec);
+
       let rawSegments: RawGroqSegment[] | null = null;
       let modelUsed = GROQ_PRIMARY_WHISPER_MODEL;
       let pieceFallback = false;
       let primaryErr: unknown;
 
-      // Primary: whisper-large-v3 with exponential backoff retries
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      // Primary: whisper-large-v3 with rate-limit pausing + exponential backoff for transient errors
+      let nonRateAttempts = 0;
+      while (rawSegments === null && nonRateAttempts < 3) {
+        const pauseUntilMs = quotaTracker.getPauseUntilMs(pieceDurSec, nowFn());
+        if (pauseUntilMs !== null) {
+          await pauseForQuota(pauseUntilMs - nowFn(), "within 5% of Groq hourly audio limit");
+        }
         try {
           rawSegments = await callGroqWithModel(groq, piece.path, GROQ_PRIMARY_WHISPER_MODEL, {
             prompt,
             languageHint,
           });
           modelUsed = GROQ_PRIMARY_WHISPER_MODEL;
-          break;
+          quotaTracker.recordUsage(pieceDurSec, nowFn());
         } catch (err) {
+          if (isRateLimitError(err)) {
+            const waitMs =
+              parseRetryAfterMs(err, nowFn()) ?? quotaTracker.getWindowResetWaitMs(nowFn());
+            await pauseForQuota(waitMs, "Groq 429 rate limit");
+            continue;
+          }
           primaryErr = err;
-          if (attempt < 3) {
-            await sleep(1500 * Math.pow(2, attempt - 1));
+          nonRateAttempts += 1;
+          if (nonRateAttempts < 3) {
+            await sleepFn(1500 * Math.pow(2, nonRateAttempts - 1));
           }
         }
       }
 
-      // Fallback: whisper-large-v3-turbo
+      // Fallback: whisper-large-v3-turbo (with rate-limit pausing)
       if (rawSegments === null) {
         pieceFallback = true;
         fallbackUsed = true;
@@ -417,18 +491,31 @@ export async function transcribePieces(
             primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
           }); falling back to ${GROQ_FALLBACK_WHISPER_MODEL}.`
         );
-        try {
-          rawSegments = await callGroqWithModel(groq, piece.path, GROQ_FALLBACK_WHISPER_MODEL, {
-            prompt,
-            languageHint,
-          });
-          modelUsed = GROQ_FALLBACK_WHISPER_MODEL;
-        } catch (fbErr) {
-          throw new TranscriptionError(
-            `Both ${GROQ_PRIMARY_WHISPER_MODEL} and ${GROQ_FALLBACK_WHISPER_MODEL} failed on piece ${piece.index}: ${
-              fbErr instanceof Error ? fbErr.message : String(fbErr)
-            }`
-          );
+        while (rawSegments === null) {
+          const pauseUntilMs = quotaTracker.getPauseUntilMs(pieceDurSec, nowFn());
+          if (pauseUntilMs !== null) {
+            await pauseForQuota(pauseUntilMs - nowFn(), "within 5% of Groq hourly audio limit");
+          }
+          try {
+            rawSegments = await callGroqWithModel(groq, piece.path, GROQ_FALLBACK_WHISPER_MODEL, {
+              prompt,
+              languageHint,
+            });
+            modelUsed = GROQ_FALLBACK_WHISPER_MODEL;
+            quotaTracker.recordUsage(pieceDurSec, nowFn());
+          } catch (fbErr) {
+            if (isRateLimitError(fbErr)) {
+              const waitMs =
+                parseRetryAfterMs(fbErr, nowFn()) ?? quotaTracker.getWindowResetWaitMs(nowFn());
+              await pauseForQuota(waitMs, "Groq 429 rate limit");
+              continue;
+            }
+            throw new TranscriptionError(
+              `Both ${GROQ_PRIMARY_WHISPER_MODEL} and ${GROQ_FALLBACK_WHISPER_MODEL} failed on piece ${piece.index}: ${
+                fbErr instanceof Error ? fbErr.message : String(fbErr)
+              }`
+            );
+          }
         }
       }
 
@@ -442,6 +529,9 @@ export async function transcribePieces(
           fallbackUsed: pieceFallback,
           segments: cleaned,
         });
+      }
+      if (options?.onPieceSaved && cleaned.length > 0) {
+        await options.onPieceSaved(cleaned, piece.index);
       }
       collectedSegments.push(...cleaned);
     }
