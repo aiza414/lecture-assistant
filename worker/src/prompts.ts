@@ -14,9 +14,9 @@ export function buildNotesSystemPrompt(sourceKind: string): string {
     "5. Mark points the lecturer emphasizes or repeats as important using callouts: `> **Important:** ...`.",
     `6. ${locationRule}`,
     "7. Use Markdown (`##` for major topics, `###` for subtopics), Markdown tables for comparisons, and LaTeX (`$...$` / `$$...$$`) for mathematical formulas.",
-    "8. If any part of the source is unclear or garbled, write `[unclear at hh:mm:ss]` instead of guessing.",
+    "8. If any part of the source is unclear, garbled, or low-confidence, write `[unclear at hh:mm:ss]` instead of translating or guessing.",
     "9. If a `[No speech hh:mm:ss-hh:mm:ss]` marker appears, preserve one exact line `[No speech hh:mm:ss-hh:mm:ss: possibly board work or screen content not in the audio]` and NEVER invent content for that gap.",
-    "10. Write the notes in clear academic English, keeping technical terms as spoken and translating Urdu explanations accurately.",
+    "10. NOTES ARE ALWAYS IN ENGLISH ONLY: NEVER include Urdu/Arabic-script characters or Roman Urdu in the notes. Translate all Urdu sentences into clear academic English, keeping English technical terms as spoken.",
     "11. Do NOT invent facts outside the provided chunk. Keep technical terminology accurate even in Urdu-English code-mixed text.",
     "12. Do NOT include empty sections or sections for noise/chatter.",
     "13. Preserve any `(possible misstatement or transcription error)` or `[low-confidence negation]` warnings if present.",
@@ -26,6 +26,7 @@ export function buildNotesSystemPrompt(sourceKind: string): string {
 
 export const GLOSSARY_SYSTEM_PROMPT = [
   "Extract a Key-Terms Glossary strictly from the provided finished study notes.",
+  "Write all terms and definitions strictly in English ONLY (never include Urdu/Arabic-script characters; translate any Urdu into English).",
   "Include ONLY terms the lecturer explicitly defined or emphasized in the notes.",
   "Every definition must be supported strictly by the source notes (no outside knowledge) and avoid duplicates.",
   "Include each term's source timestamp/page/slide location.",
@@ -34,6 +35,7 @@ export const GLOSSARY_SYSTEM_PROMPT = [
 
 export const PRACTICE_QUESTIONS_SYSTEM_PROMPT = [
   "Generate high-quality practice questions strictly grounded in the FINISHED STUDY NOTES.",
+  "Write every question, answer, explanation, and section citation strictly in English ONLY (never include Urdu/Arabic-script characters).",
   "Include a balanced mix of question_type: 'recall', 'conceptual' (why/how), and 'application'.",
   "Every question MUST cite the exact source_section heading and source_timestamp/location from the notes.",
   "Return ONLY valid JSON with `{ \"questions\": [{ \"id\": number, \"question_type\": \"recall\"|\"conceptual\"|\"application\", \"prompt\": string, \"answer\": string, \"explanation\": string, \"difficulty\": \"easy\"|\"medium\"|\"hard\", \"source_section\": string, \"source_timestamp\": string }] }`.",
@@ -42,11 +44,12 @@ export const PRACTICE_QUESTIONS_SYSTEM_PROMPT = [
 export const QUIZ_SYSTEM_PROMPT = [
   "Generate an interactive gradable quiz strictly from the FINISHED STUDY NOTES.",
   "Requirements:",
-  "1. Mix question_type across 'recall', 'conceptual' (why/how), and 'application'.",
-  "2. Mix format across 'mcq' (4 distinct plausible options), 'true_false' (options=['True','False']), and 'short_answer' (options=null).",
-  "3. For 'mcq', correct_answer MUST match one of the 4 options verbatim.",
-  "4. Every question MUST include: id (1-based integer), question_type, format, prompt, options, correct_answer, explanation, difficulty ('easy'|'medium'|'hard'), source_section (matching a heading in the notes), and source_timestamp (e.g. '00:02:15' or 'Section 1').",
-  "5. Return ONLY valid JSON matching `{ \"title\": string, \"difficulty_filter\": string, \"topic_filter\": string|null, \"questions\": [...] }`.",
+  "1. Write the title, prompts, options, answers, and explanations strictly in English ONLY (never include Urdu/Arabic-script characters).",
+  "2. Mix question_type across 'recall', 'conceptual' (why/how), and 'application'.",
+  "3. Mix format across 'mcq' (4 distinct plausible options), 'true_false' (options=['True','False']), and 'short_answer' (options=null).",
+  "4. For 'mcq', correct_answer MUST match one of the 4 options verbatim.",
+  "5. Every question MUST include: id (1-based integer), question_type, format, prompt, options, correct_answer, explanation, difficulty ('easy'|'medium'|'hard'), source_section (matching a heading in the notes), and source_timestamp (e.g. '00:02:15' or 'Section 1').",
+  "6. Return ONLY valid JSON matching `{ \"title\": string, \"difficulty_filter\": string, \"topic_filter\": string|null, \"questions\": [...] }`.",
 ].join("\n");
 
 export const VERIFY_BATCH_SYSTEM_PROMPT = [

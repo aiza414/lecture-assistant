@@ -644,6 +644,7 @@ export async function runAudioPipeline(
       }
       const res = await classifyAndCorrectTranscriptWindows(transcript.segments, termHints, llm, {
         checkpoint: ckpt,
+        scriptPreference: normalizeScriptPreference(options.scriptPreference),
         onProgress,
       });
       return { value: res, status: "completed" };

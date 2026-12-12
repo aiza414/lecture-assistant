@@ -98,7 +98,7 @@ export function buildWhisperPrompt(
     prefix = "Transcribe academic English lecture clearly, preserving technical terms.";
   } else if (normScript === "english") {
     prefix =
-      "Transcribe the whole lecture in English letters (Urdu parts in Roman Urdu or translated, keeping technical terms as spoken).";
+      "Transcribe the lecture in English (translate any Urdu parts into English, no Roman Urdu, keeping technical terms as spoken).";
   } else if (normScript === "urdu") {
     prefix =
       "Transcribe Urdu in Urdu script and keep English technical terms in English letters.";

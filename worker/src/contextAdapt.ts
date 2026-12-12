@@ -1,8 +1,10 @@
 import {
   ContextAdaptationTermsSchema,
   formatTimestamp,
+  normalizeScriptPreference,
   SegmentClassifyAndCorrectBatchSchema,
   TranscriptCorrectionBatchSchema,
+  type ScriptPreference,
   type SegmentClassificationItem,
   type TranscriptCorrectionItem,
   type TranscriptSegment,
@@ -331,6 +333,7 @@ export async function classifyAndCorrectTranscriptWindows(
     targetWindowWords?: number;
     neighborOverlap?: number;
     confidenceThreshold?: number;
+    scriptPreference?: ScriptPreference;
     onProgress?: (msg: string) => void;
   }
 ): Promise<ClassifiedSegmentsResult> {
@@ -343,6 +346,8 @@ export async function classifyAndCorrectTranscriptWindows(
   const targetWindowWords = options?.targetWindowWords ?? 2000;
   const neighborOverlap = options?.neighborOverlap ?? 3;
   const confidenceThreshold = options?.confidenceThreshold ?? 0.8;
+  const normScript = normalizeScriptPreference(options?.scriptPreference);
+  const englishCleanupMode = normScript === "english";
 
   const updated: TranscriptSegment[] = segments.map((s) => ({
     ...s,
@@ -386,14 +391,22 @@ export async function classifyAndCorrectTranscriptWindows(
           idxs
             .map((idx) => {
               const s = updated[idx];
-              const highTag = isHighWhisperConfidence(s) ? " [HIGH_ASR_CONF]" : "";
+              const highTag =
+                !englishCleanupMode && isHighWhisperConfidence(s) ? " [HIGH_ASR_CONF]" : "";
               return `[${idx}] (${formatTimestamp(s.start_sec)})${highTag} ${s.text}`;
             })
             .join("\n");
 
+        const systemContent = englishCleanupMode
+          ? [
+              MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT,
+              "SCRIPT MODE = ENGLISH ONLY: For every intelligible segment containing Urdu script or Roman Urdu, provide a correction in `corrections` that translates the Urdu parts into natural English (NEVER Roman Urdu), keeps English technical terms as spoken, and NEVER uses translation to fix or guess unclear audio (`[unclear at hh:mm:ss]` or garbled segments stay `classification='unclear'` and `[unclear at hh:mm:ss]`).",
+            ].join("\n")
+          : MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT;
+
         const resp = await llm.completeJson(
           [
-            { role: "system", content: MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT },
+            { role: "system", content: systemContent },
             {
               role: "user",
               content: [
@@ -425,8 +438,11 @@ export async function classifyAndCorrectTranscriptWindows(
 
       for (const idx of targetIndices) {
         let seg = updated[idx];
-        // Skip correction when Whisper confidence is high
-        if (!isHighWhisperConfidence(seg)) {
+        const alreadyUnclear = seg.text.includes("[unclear at ");
+        // Skip correction when Whisper confidence is high (unless english mode needs Urdu->English translation), and never overwrite [unclear at ...]
+        const skipCorrection =
+          alreadyUnclear || (!englishCleanupMode && isHighWhisperConfidence(seg));
+        if (!skipCorrection) {
           seg = applyCorrectionIfConfident(seg, corrByIndex.get(idx), confidenceThreshold);
         }
 

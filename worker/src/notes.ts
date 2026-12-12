@@ -4,6 +4,7 @@ import {
   formatTimestamp,
   GlossaryOutputSchema,
   normalizeChunkHeadings,
+  sanitizeEnglishStudyText,
   type GlossaryTerm,
   type LanguageHint,
   type TranscriptSegment,
@@ -70,9 +71,9 @@ function deduplicateGlossary(terms: GlossaryTerm[]): GlossaryTerm[] {
     if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push({
-      term: t.term.trim(),
-      definition: t.definition.trim(),
-      location: t.location.trim(),
+      term: sanitizeEnglishStudyText(t.term.trim()),
+      definition: sanitizeEnglishStudyText(t.definition.trim()),
+      location: sanitizeEnglishStudyText(t.location.trim()),
     });
   }
   return out;
@@ -207,8 +208,11 @@ export async function generateNotesMapReduce(
       chunkIndex: chunk.index,
       startLabel: chunk.startLabel,
       endLabel: chunk.endLabel,
-      topicsCovered: parsed.topics_covered,
-      markdownNotes: normalizeChunkHeadings(parsed.markdown_notes),
+      topicsCovered: parsed.topics_covered.map((t) => sanitizeEnglishStudyText(t, chunk.startLabel)),
+      markdownNotes: sanitizeEnglishStudyText(
+        normalizeChunkHeadings(parsed.markdown_notes),
+        chunk.startLabel
+      ),
     };
     if (ckpt) await ckpt.saveJson(ckptKey, rec);
     chunkRecords.push(rec);
@@ -229,12 +233,12 @@ export async function generateNotesMapReduce(
     : "";
 
   const excludedMd = formatExcludedMarkdown(excludedSegments);
-  const bodyParts = [mergedBody, glossaryMd];
-  if (excludedMd) bodyParts.push(excludedMd);
-  const fullBody = bodyParts.join("\n\n").trim();
+  const fullBody = [mergedBody, glossaryMd].join("\n\n").trim();
 
   const tocMd = buildTableOfContents(`${mergedBody}\n\n${glossaryMd}`);
-  const finalMarkdown = `# ${title}\n\n${visualNotice}${tocMd}\n\n---\n\n${fullBody}\n`;
+  const finalMarkdown = sanitizeEnglishStudyText(
+    `# ${title}\n\n${visualNotice}${tocMd}\n\n---\n\n${fullBody}\n`
+  );
 
   if (ckpt) {
     await ckpt.saveText("notes.md", finalMarkdown);

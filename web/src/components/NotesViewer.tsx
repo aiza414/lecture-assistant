@@ -233,6 +233,9 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
                     {children}
                   </h3>
                 ),
+                p: ({ children }) => <p dir="auto">{children}</p>,
+                li: ({ children }) => <li dir="auto">{children}</li>,
+                blockquote: ({ children }) => <blockquote dir="auto">{children}</blockquote>,
               }}
             >
               {notes.notes_markdown}
@@ -283,7 +286,10 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
                 </span>
               </button>
               {showExcluded && (
-                <div className="markdown-notes mt-4 border-t border-slate-100 pt-4 text-sm text-slate-700">
+                <div
+                  dir="auto"
+                  className="markdown-notes mt-4 border-t border-slate-100 pt-4 text-sm text-slate-700"
+                >
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>
                     {notes.excluded_markdown}
                   </ReactMarkdown>

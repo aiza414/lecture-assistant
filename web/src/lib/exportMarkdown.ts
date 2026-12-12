@@ -1,4 +1,4 @@
-import { buildTableOfContents } from "@lecture-assistant/shared";
+import { buildTableOfContents, wrapRtlLinesWithUnicodeIsolates } from "@lecture-assistant/shared";
 import type { LectureRow, NotesRow, QuizRow } from "./types";
 
 /**
@@ -94,7 +94,7 @@ export function buildMarkdownExport(
     lines.push("");
   }
 
-  return lines.join("\n");
+  return wrapRtlLinesWithUnicodeIsolates(lines.join("\n"));
 }
 
 export function slugifyFilename(title: string): string {

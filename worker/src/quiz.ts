@@ -1,6 +1,7 @@
 import {
   PracticeQuestionsPayloadSchema,
   QuizPayloadSchema,
+  sanitizeEnglishStudyText,
   type DifficultyFilter,
   type PracticeQuestionsPayload,
   type QuizPayload,
@@ -56,8 +57,18 @@ export async function generatePracticeQuestions(
     }
   );
 
-  if (ckpt) await ckpt.saveJson("practice_questions.json", payload);
-  return payload;
+  const sanitized: PracticeQuestionsPayload = {
+    questions: payload.questions.map((q) => ({
+      ...q,
+      prompt: sanitizeEnglishStudyText(q.prompt, q.source_timestamp),
+      answer: sanitizeEnglishStudyText(q.answer, q.source_timestamp),
+      explanation: sanitizeEnglishStudyText(q.explanation, q.source_timestamp),
+      source_section: sanitizeEnglishStudyText(q.source_section, q.source_timestamp),
+    })),
+  };
+
+  if (ckpt) await ckpt.saveJson("practice_questions.json", sanitized);
+  return sanitized;
 }
 
 export async function generateQuiz(
@@ -108,6 +119,19 @@ export async function generateQuiz(
     }
   );
 
-  if (ckpt) await ckpt.saveJson("quiz.json", payload);
-  return payload;
+  const sanitized: QuizPayload = {
+    ...payload,
+    title: sanitizeEnglishStudyText(payload.title),
+    questions: payload.questions.map((q) => ({
+      ...q,
+      prompt: sanitizeEnglishStudyText(q.prompt, q.source_timestamp),
+      options: q.options ? q.options.map((opt) => sanitizeEnglishStudyText(opt, q.source_timestamp)) : null,
+      correct_answer: sanitizeEnglishStudyText(q.correct_answer, q.source_timestamp),
+      explanation: sanitizeEnglishStudyText(q.explanation, q.source_timestamp),
+      source_section: sanitizeEnglishStudyText(q.source_section, q.source_timestamp),
+    })),
+  };
+
+  if (ckpt) await ckpt.saveJson("quiz.json", sanitized);
+  return sanitized;
 }

@@ -43,6 +43,47 @@ export function formatTimestamp(seconds: number): string {
   return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+export const ARABIC_SCRIPT_RE =
+  /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
+const ARABIC_SCRIPT_RUN_RE =
+  /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+(?:\s+[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*/g;
+
+/**
+ * Strip any leaked Urdu/Arabic-script spans from English-only study outputs,
+ * replacing them with `[unclear at hh:mm:ss]` (when a timestamp is available) or `[unclear]`.
+ */
+export function sanitizeEnglishStudyText(text: string, fallbackTimestamp?: string): string {
+  if (!ARABIC_SCRIPT_RE.test(text)) return text;
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!ARABIC_SCRIPT_RE.test(line)) return line;
+      const tsMatch = line.match(/\b(\d{2}:\d{2}:\d{2})\b/);
+      const marker = tsMatch
+        ? `[unclear at ${tsMatch[1]}]`
+        : fallbackTimestamp
+        ? `[unclear at ${fallbackTimestamp}]`
+        : "[unclear]";
+      return line.replace(ARABIC_SCRIPT_RUN_RE, marker).replace(/\s{2,}/g, " ").trimEnd();
+    })
+    .join("\n");
+}
+
+/**
+ * Wrap any line containing Urdu/Arabic-script characters in Unicode bidi isolates (U+2067 ... U+2069).
+ */
+export function wrapRtlLinesWithUnicodeIsolates(markdown: string): string {
+  return markdown
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!ARABIC_SCRIPT_RE.test(line)) return line;
+      if (line.startsWith("\u2067") && line.endsWith("\u2069")) return line;
+      return `\u2067${line}\u2069`;
+    })
+    .join("\n");
+}
+
 export function slugifyHeading(text: string): string {
   const slug = text
     .trim()

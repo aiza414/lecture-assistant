@@ -21,6 +21,10 @@ import {
 import { SupabaseNotice } from "@/components/SupabaseNotice";
 import { compressMediaToAudioOnlyFile } from "@/lib/audioCompress";
 import {
+  DEFAULT_SCRIPT_PREFERENCE,
+  SCRIPT_PREFERENCE_OPTIONS,
+} from "@/lib/types";
+import {
   BUCKET_WARN_BYTES,
   estimateBucketUsageBytes,
   getSupabaseClient,
@@ -64,7 +68,9 @@ export default function HomePage() {
   const [localPath, setLocalPath] = useState("");
 
   const [language, setLanguage] = useState<LanguageHint>("mixed");
-  const [scriptPreference, setScriptPreference] = useState<ScriptPreference>("mixed");
+  const [scriptPreference, setScriptPreference] = useState<ScriptPreference>(
+    DEFAULT_SCRIPT_PREFERENCE
+  );
   const [numQuestions, setNumQuestions] = useState(6);
   const [difficulty, setDifficulty] = useState<DifficultyFilter>("mixed");
   const [topic, setTopic] = useState("");
@@ -475,9 +481,11 @@ export default function HomePage() {
               onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             >
-              <option value="mixed">Mixed (Urdu + English)</option>
-              <option value="english">English / Roman Urdu</option>
-              <option value="urdu">Urdu script</option>
+              {SCRIPT_PREFERENCE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </div>
           <div>

@@ -1,19 +1,28 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  ARABIC_SCRIPT_RE,
   CreateLectureJobInputSchema,
   normalizeLanguageHint,
   normalizeScriptPreference,
 } from "@lecture-assistant/shared";
 import { cleanupCompletedMediaAndTmp, deleteOldTmpFiles } from "../worker/src/cleanup.js";
 import type { WorkerSettings } from "../worker/src/config.js";
+import { classifyAndCorrectTranscriptWindows } from "../worker/src/contextAdapt.js";
+import type { OpenRouterClient } from "../worker/src/llmClient.js";
+import { generateNotesMapReduce } from "../worker/src/notes.js";
 import {
   GroqQuotaTracker,
   isRateLimitError,
   parseRetryAfterMs,
 } from "../worker/src/quota.js";
+import { buildMarkdownExport } from "../web/src/lib/exportMarkdown.js";
+import {
+  DEFAULT_SCRIPT_PREFERENCE,
+  SCRIPT_PREFERENCE_OPTIONS,
+} from "../web/src/lib/types.js";
 
 function makeSettings(workDir: string): WorkerSettings {
   return {
@@ -155,13 +164,198 @@ describe("Free-tier storage cleanup", () => {
 });
 
 describe("Urdu/English schema defaults & legacy normalization", () => {
-  it("defaults CreateLectureJobInputSchema to mixed language and mixed script", () => {
+  it("defaults CreateLectureJobInputSchema to mixed language and mixed script, and exposes Mixed/English/Urdu selector labels", () => {
     const parsed = CreateLectureJobInputSchema.parse({ input_type: "text", title: "Bio" });
     expect(parsed.language).toBe("mixed");
     expect(parsed.script_preference).toBe("mixed");
+    expect(DEFAULT_SCRIPT_PREFERENCE).toBe("mixed");
+    expect(SCRIPT_PREFERENCE_OPTIONS).toEqual([
+      { value: "mixed", label: "Mixed (Urdu + English)" },
+      { value: "english", label: "English" },
+      { value: "urdu", label: "Urdu script" },
+    ]);
     expect(normalizeLanguageHint("hi")).toBe("mixed");
     expect(normalizeScriptPreference("auto")).toBe("mixed");
     expect(normalizeScriptPreference("roman")).toBe("english");
     expect(normalizeScriptPreference("devanagari")).toBe("urdu");
+  });
+
+  it("ensures notes output contains no Arabic-script characters in English mode, preserves [unclear at hh:mm:ss] in english cleanup, and isolates Urdu lines in Markdown export", async () => {
+    // 1. Cleanup in "english" mode translates Urdu to English and preserves [unclear at hh:mm:ss]
+    const cleanupLlm = {
+      completeJson: vi.fn().mockResolvedValue({
+        items: [
+          {
+            index: 0,
+            classification: "lecture_content",
+            is_important_callout: false,
+            possible_misstatement: false,
+            reason: "lecture",
+          },
+          {
+            index: 1,
+            classification: "unclear",
+            is_important_callout: false,
+            possible_misstatement: false,
+            reason: "garbled",
+          },
+        ],
+        corrections: [
+          {
+            index: 0,
+            corrected_text: "Today we study Thermodynamics.",
+            confidence: 0.95,
+            reason: "translated Urdu to English",
+          },
+          {
+            index: 1,
+            corrected_text: "Should not replace unclear marker.",
+            confidence: 0.99,
+            reason: "should be ignored",
+          },
+        ],
+      }),
+    } as unknown as OpenRouterClient;
+
+    const cleaned = await classifyAndCorrectTranscriptWindows(
+      [
+        {
+          index: 0,
+          start_sec: 0,
+          end_sec: 5,
+          text: "آج ہم thermodynamics پڑھیں گے۔",
+          original_text: "آج ہم thermodynamics پڑھیں گے۔",
+          classification: "lecture_content",
+          is_important_callout: false,
+          flags: [],
+          is_silence_gap: false,
+          whisper_avg_logprob: -0.1,
+        },
+        {
+          index: 1,
+          start_sec: 6,
+          end_sec: 10,
+          text: "[unclear at 00:00:06]",
+          original_text: "[unclear at 00:00:06]",
+          classification: "unclear",
+          is_important_callout: false,
+          flags: [],
+          is_silence_gap: false,
+        },
+      ],
+      ["thermodynamics"],
+      cleanupLlm,
+      { scriptPreference: "english" }
+    );
+    expect(cleaned.allSegments[0].text).toBe("Today we study Thermodynamics.");
+    expect(cleaned.allSegments[1].text).toBe("[unclear at 00:00:06]");
+
+    // 2. Generated notes & glossary contain NO Arabic-script characters even if LLM leaks Urdu or excluded segments have Urdu
+    const notesLlm = {
+      completeJson: vi
+        .fn()
+        .mockResolvedValueOnce({
+          topics_covered: ["Thermodynamics (حرارت)"],
+          markdown_notes:
+            "## Thermodynamics (00:00:00)\n\n- Energy is conserved (توانائی محفوظ رہتی ہے).",
+        })
+        .mockResolvedValueOnce({
+          terms: [
+            {
+              term: "Entropy",
+              definition: "Measure of disorder (بے ترتیبی).",
+              location: "00:00:00",
+            },
+          ],
+        }),
+    } as unknown as OpenRouterClient;
+
+    const bundle = await generateNotesMapReduce(
+      [
+        {
+          index: 0,
+          startSec: 0,
+          endSec: 15,
+          startLabel: "00:00:00",
+          endLabel: "00:00:15",
+          wordCount: 8,
+          text: "[00:00:00] Today we study Thermodynamics.",
+        },
+      ],
+      notesLlm,
+      {
+        lectureTitle: "Thermo Lecture",
+        subject: "Physics",
+        language: "mixed",
+        excludedSegments: [
+          {
+            index: 1,
+            start_sec: 20,
+            end_sec: 25,
+            text: "سب لوگ حاضری لگا دیں",
+            original_text: "سب لوگ حاضری لگا دیں",
+            classification: "administrative",
+            is_important_callout: false,
+            flags: [],
+            is_silence_gap: false,
+          },
+        ],
+      }
+    );
+
+    expect(ARABIC_SCRIPT_RE.test(bundle.notesMarkdown)).toBe(false);
+    expect(ARABIC_SCRIPT_RE.test(JSON.stringify(bundle.glossary))).toBe(false);
+    expect(bundle.excludedMarkdown).toContain("سب لوگ حاضری لگا دیں");
+
+    // 3. Markdown export wraps any Urdu line in Unicode isolates (U+2067 ... U+2069)
+    const exported = buildMarkdownExport(
+      {
+        id: "lec-1",
+        title: "Thermo Lecture",
+        subject: "Physics",
+        language: "mixed",
+        script_preference: "english",
+        input_type: "audio",
+        source_url: null,
+        storage_path: null,
+        local_path: null,
+        raw_text: null,
+        technical_terms: [],
+        term_hints: [],
+        reference_url: null,
+        reference_text: null,
+        source_kind: "audio",
+        whisper_models: ["whisper-large-v3"],
+        has_missing_visual_cue: false,
+        notices: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        id: "notes-1",
+        lecture_id: "lec-1",
+        notes_markdown: bundle.notesMarkdown,
+        toc_markdown: "",
+        excluded_markdown: bundle.excludedMarkdown,
+        glossary: bundle.glossary,
+        chunk_records: bundle.chunkRecords,
+        verification_report: {
+          grounded: true,
+          grounding_score: 1,
+          checked_claims_count: 1,
+          flagged_items: [],
+          summary: "OK",
+        },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }
+    );
+
+    const urduLine = exported
+      .split("\n")
+      .find((line) => line.includes("سب لوگ حاضری لگا دیں"));
+    expect(urduLine).toBeDefined();
+    expect(urduLine?.startsWith("\u2067")).toBe(true);
+    expect(urduLine?.endsWith("\u2069")).toBe(true);
   });
 });

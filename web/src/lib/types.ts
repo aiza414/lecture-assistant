@@ -10,6 +10,17 @@ import type {
   VerificationReport,
 } from "@lecture-assistant/shared";
 
+export const DEFAULT_SCRIPT_PREFERENCE: ScriptPreference = "mixed";
+
+export const SCRIPT_PREFERENCE_OPTIONS: ReadonlyArray<{
+  value: ScriptPreference;
+  label: string;
+}> = [
+  { value: "mixed", label: "Mixed (Urdu + English)" },
+  { value: "english", label: "English" },
+  { value: "urdu", label: "Urdu script" },
+];
+
 export interface LectureRow {
   id: string;
   title: string;

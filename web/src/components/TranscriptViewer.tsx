@@ -95,10 +95,10 @@ export function TranscriptViewer({ segments }: TranscriptViewerProps) {
                 )}
               </div>
 
-              <p className="text-sm leading-relaxed text-slate-800">{seg.text}</p>
+              <p dir="auto" className="text-sm leading-relaxed text-slate-800">{seg.text}</p>
 
               {showDiff && wasCorrected && (
-                <p className="mt-1.5 rounded bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
+                <p dir="auto" className="mt-1.5 rounded bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
                   <strong>Original ASR:</strong> {seg.original_text}
                   {seg.correction_confidence !== null && (
                     <span className="ml-2 text-slate-400">
