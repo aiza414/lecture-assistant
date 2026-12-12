@@ -33,6 +33,7 @@ export const JobStatusSchema = z.enum([
   "queued",
   "running",
   "waiting_quota",
+  "partial",
   "completed",
   "failed",
 ]);
@@ -53,6 +54,8 @@ export const TranscriptSegmentSchema = z.object({
   flags: z.array(z.string()).default([]),
   is_silence_gap: z.boolean().default(false),
   whisper_model: z.string().optional(),
+  whisper_avg_logprob: z.number().optional(),
+  whisper_no_speech_prob: z.number().optional(),
 });
 export type TranscriptSegment = z.infer<typeof TranscriptSegmentSchema>;
 
@@ -239,6 +242,12 @@ export const SegmentClassificationBatchSchema = z.object({
   items: z.array(SegmentClassificationItemSchema).default([]),
 });
 export type SegmentClassificationBatch = z.infer<typeof SegmentClassificationBatchSchema>;
+
+export const SegmentClassifyAndCorrectBatchSchema = z.object({
+  items: z.array(SegmentClassificationItemSchema).default([]),
+  corrections: z.array(TranscriptCorrectionItemSchema).default([]),
+});
+export type SegmentClassifyAndCorrectBatch = z.infer<typeof SegmentClassifyAndCorrectBatchSchema>;
 
 export const CreateLectureJobInputSchema = z.object({
   input_type: InputTypeSchema,

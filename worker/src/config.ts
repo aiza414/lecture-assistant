@@ -23,6 +23,8 @@ export interface WorkerSettings {
   openrouterModel: string;
   openrouterFallbackModel: string;
   groqApiKey: string;
+  groqLlmModel?: string;
+  verifyLong?: boolean;
   supabaseUrl: string;
   supabaseServiceRoleKey: string;
   supabaseBucket: string;
@@ -51,6 +53,10 @@ export function loadSettings(envPath?: string): WorkerSettings {
     openrouterModel: (process.env.OPENROUTER_MODEL ?? "nvidia/nemotron-3-nano-30b-a3b:free").trim(),
     openrouterFallbackModel: (process.env.OPENROUTER_FALLBACK_MODEL ?? "").trim(),
     groqApiKey: (process.env.GROQ_API_KEY ?? "").trim(),
+    groqLlmModel:
+      (process.env.GROQ_LLM_MODEL ?? "llama-3.3-70b-versatile").trim() ||
+      "llama-3.3-70b-versatile",
+    verifyLong: (process.env.VERIFY_LONG ?? "").trim().toLowerCase() === "true",
     supabaseUrl: (process.env.SUPABASE_URL ?? "").trim(),
     supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim(),
     supabaseBucket: (process.env.SUPABASE_BUCKET ?? "lectures").trim() || "lectures",

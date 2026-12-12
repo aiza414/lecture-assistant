@@ -113,7 +113,12 @@ export default function LectureDetailPage() {
   }, [fetchAll]);
 
   useEffect(() => {
-    if (!latestJob || latestJob.status === "completed" || latestJob.status === "failed") {
+    if (
+      !latestJob ||
+      latestJob.status === "completed" ||
+      latestJob.status === "failed" ||
+      latestJob.status === "partial"
+    ) {
       return;
     }
     const timer = setInterval(() => {
@@ -127,11 +132,12 @@ export default function LectureDetailPage() {
     setRetrying(true);
     try {
       const supabase = getSupabaseClient();
+      const failedStep = latestJob.checkpoint_state?.failed_step;
       const { error: err } = await supabase
         .from("jobs")
         .update({
           status: "queued",
-          current_step: "queued",
+          current_step: failedStep ? `retry:${failedStep}` : "queued",
           error_message: null,
           updated_at: new Date().toISOString(),
         })

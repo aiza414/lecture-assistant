@@ -14,6 +14,8 @@ import {
 import { SUPPORTED_AUDIO_VIDEO_EXTENSIONS } from "./audio.js";
 import { deleteCompletedLectureBucketFile } from "./cleanup.js";
 import { loadSettings, type WorkerSettings } from "./config.js";
+import type { ModelHealthRecord, OpenRouterClient } from "./llmClient.js";
+import type { NotesBundle } from "./notes.js";
 import {
   runAudioPipeline,
   runDocumentPipeline,
@@ -21,18 +23,23 @@ import {
   runUrlPipeline,
   type PipelineOptions,
   type PipelineOutput,
+  type PipelineStep,
+  type StepTiming,
 } from "./pipeline.js";
 import { formatEtaHHMM, GroqQuotaTracker } from "./quota.js";
 import { SupabaseCheckpointStore } from "./supabaseCheckpoint.js";
+import type { PracticeQuestionsPayload, QuizPayload } from "@lecture-assistant/shared";
+
+const workerModelHealthMap = new Map<string, ModelHealthRecord>();
 
 export interface JobRow {
   id: string;
   lecture_id: string;
-  status: "queued" | "running" | "waiting_quota" | "completed" | "failed" | string;
+  status: "queued" | "running" | "waiting_quota" | "partial" | "completed" | "failed" | string;
   current_step: string;
   progress_pct: number;
   options: Record<string, unknown> | null;
-  checkpoint_state?: { resume_at?: string } | null;
+  checkpoint_state?: { resume_at?: string; failed_step?: PipelineStep | string } | null;
   attempts: number;
 }
 
@@ -125,7 +132,11 @@ export async function processJob(
   supabase: SupabaseClient,
   job: JobRow,
   settings: WorkerSettings,
-  quotaTracker?: GroqQuotaTracker
+  quotaTracker?: GroqQuotaTracker,
+  extra?: {
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
+  }
 ): Promise<PipelineOutput> {
   const { data: lectureData, error: lectureErr } = await supabase
     .from("lectures")
@@ -142,6 +153,14 @@ export async function processJob(
     difficulty?: DifficultyFilter;
     topic?: string;
   };
+  const failedStepRaw = job.checkpoint_state?.failed_step;
+  const resumeFromStep: PipelineStep | undefined =
+    failedStepRaw === "classify_and_correct" ||
+    failedStepRaw === "notes" ||
+    failedStepRaw === "quiz" ||
+    failedStepRaw === "verify"
+      ? failedStepRaw
+      : undefined;
 
   const runDir = path.join(settings.workDir, lecture.id);
   const ckpt = new SupabaseCheckpointStore(supabase, lecture.id, runDir);
@@ -158,6 +177,19 @@ export async function processJob(
     numQuestions: Number(jobOpts.num_questions ?? 6),
     difficulty: jobOpts.difficulty ?? "mixed",
     topic: jobOpts.topic,
+    resumeFromStep,
+  };
+
+  const onStepTiming = async (timing: StepTiming) => {
+    await recordJobEvent(
+      supabase,
+      job.id,
+      lecture.id,
+      `timing:${timing.step}`,
+      `Step '${timing.step}' ${timing.status} in ${(timing.durationMs / 1000).toFixed(2)}s.`,
+      timing.status === "failed" ? "error" : "info",
+      { step_name: timing.step, duration_ms: timing.durationMs, step_status: timing.status }
+    );
   };
 
   const onProgress = (msg: string) => {
@@ -263,6 +295,52 @@ export async function processJob(
     );
   };
 
+  let existingNotes: NotesBundle | null = null;
+  let existingQuiz: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null = null;
+  if (resumeFromStep === "quiz" || resumeFromStep === "verify") {
+    const { data: notesRow } = await supabase
+      .from("notes")
+      .select("*")
+      .eq("lecture_id", lecture.id)
+      .maybeSingle();
+    if (notesRow && typeof notesRow.notes_markdown === "string") {
+      existingNotes = {
+        title: lecture.title,
+        notesMarkdown: notesRow.notes_markdown,
+        glossary: Array.isArray(notesRow.glossary) ? notesRow.glossary : [],
+        chunkRecords: Array.isArray(notesRow.chunk_records) ? notesRow.chunk_records : [],
+        excludedMarkdown: typeof notesRow.excluded_markdown === "string" ? notesRow.excluded_markdown : "",
+      };
+    }
+    if (resumeFromStep === "verify") {
+      const { data: quizRows } = await supabase
+        .from("quizzes")
+        .select("*")
+        .eq("lecture_id", lecture.id)
+        .order("created_at", { ascending: false })
+        .limit(1);
+      const qRow = Array.isArray(quizRows) ? quizRows[0] : undefined;
+      if (qRow?.quiz_payload) {
+        existingQuiz = {
+          practiceQuestions: {
+            questions: Array.isArray(qRow.practice_questions) ? qRow.practice_questions : [],
+          },
+          quiz: qRow.quiz_payload as QuizPayload,
+        };
+      }
+    }
+  }
+
+  const sharedPipelineCallbacks = {
+    onProgress,
+    onStepTiming,
+    checkpoint: ckpt,
+    existingNotes,
+    existingQuiz,
+    llm: extra?.llm,
+    healthMap: extra?.healthMap ?? workerModelHealthMap,
+  };
+
   const quotaCallbacks = {
     existingSegments,
     quotaTracker: tracker,
@@ -278,8 +356,7 @@ export async function processJob(
       output = await runUrlPipeline(lecture.source_url, {
         settings,
         options: pipelineOpts,
-        onProgress,
-        checkpoint: ckpt,
+        ...sharedPipelineCallbacks,
         ...quotaCallbacks,
       });
     } else if (lecture.input_type === "upload" || lecture.input_type === "document") {
@@ -287,50 +364,70 @@ export async function processJob(
       if (!bucketPath) {
         throw new Error(`Lecture input_type is '${lecture.input_type}' but storage_path is empty.`);
       }
-      const inputDir = path.join(runDir, "input");
-      const localDownloaded = path.join(inputDir, path.basename(bucketPath));
-      const filePath = fs.existsSync(localDownloaded)
-        ? localDownloaded
-        : await downloadFromStorage(supabase, settings.supabaseBucket, bucketPath, inputDir);
-
-      if (isMediaExtension(filePath)) {
-        output = await runAudioPipeline(filePath, {
+      const hasSavedTranscript =
+        (await ckpt.exists("transcript.json")) ||
+        (Boolean(resumeFromStep) && existingSegments.length > 0);
+      if (hasSavedTranscript && isMediaExtension(bucketPath)) {
+        output = await runAudioPipeline("", {
           settings,
           options: pipelineOpts,
-          onProgress,
-          checkpoint: ckpt,
+          ...sharedPipelineCallbacks,
           ...quotaCallbacks,
         });
       } else {
-        output = await runDocumentPipeline(filePath, {
-          settings,
-          options: pipelineOpts,
-          onProgress,
-          checkpoint: ckpt,
-        });
+        const inputDir = path.join(runDir, "input");
+        const localDownloaded = path.join(inputDir, path.basename(bucketPath));
+        const filePath = fs.existsSync(localDownloaded)
+          ? localDownloaded
+          : await downloadFromStorage(supabase, settings.supabaseBucket, bucketPath, inputDir);
+
+        if (isMediaExtension(filePath)) {
+          output = await runAudioPipeline(filePath, {
+            settings,
+            options: pipelineOpts,
+            ...sharedPipelineCallbacks,
+            ...quotaCallbacks,
+          });
+        } else {
+          output = await runDocumentPipeline(filePath, {
+            settings,
+            options: pipelineOpts,
+            ...sharedPipelineCallbacks,
+          });
+        }
       }
     } else if (lecture.input_type === "local_path") {
       if (!lecture.local_path) {
         throw new Error("Lecture input_type is 'local_path' but local_path is empty.");
       }
-      if (!fs.existsSync(lecture.local_path)) {
-        throw new Error(`Local file does not exist on worker PC: ${lecture.local_path}`);
-      }
-      if (isMediaExtension(lecture.local_path)) {
-        output = await runAudioPipeline(lecture.local_path, {
+      const hasSavedTranscript =
+        (await ckpt.exists("transcript.json")) ||
+        (Boolean(resumeFromStep) && existingSegments.length > 0);
+      if (hasSavedTranscript && isMediaExtension(lecture.local_path)) {
+        output = await runAudioPipeline("", {
           settings,
           options: pipelineOpts,
-          onProgress,
-          checkpoint: ckpt,
+          ...sharedPipelineCallbacks,
           ...quotaCallbacks,
         });
       } else {
-        output = await runDocumentPipeline(lecture.local_path, {
-          settings,
-          options: pipelineOpts,
-          onProgress,
-          checkpoint: ckpt,
-        });
+        if (!fs.existsSync(lecture.local_path)) {
+          throw new Error(`Local file does not exist on worker PC: ${lecture.local_path}`);
+        }
+        if (isMediaExtension(lecture.local_path)) {
+          output = await runAudioPipeline(lecture.local_path, {
+            settings,
+            options: pipelineOpts,
+            ...sharedPipelineCallbacks,
+            ...quotaCallbacks,
+          });
+        } else {
+          output = await runDocumentPipeline(lecture.local_path, {
+            settings,
+            options: pipelineOpts,
+            ...sharedPipelineCallbacks,
+          });
+        }
       }
     } else if (lecture.input_type === "text") {
       if (!lecture.raw_text?.trim()) {
@@ -340,8 +437,7 @@ export async function processJob(
         sourceKind: "transcript",
         settings,
         options: pipelineOpts,
-        onProgress,
-        checkpoint: ckpt,
+        ...sharedPipelineCallbacks,
       });
     } else {
       throw new Error(`Unsupported input_type: ${String(lecture.input_type)}`);
@@ -349,7 +445,7 @@ export async function processJob(
 
     await updateJobStatus(supabase, job.id, { current_step: "saving_results", progress_pct: 96 });
 
-    // Persist transcript segments if present
+    // Persist transcript segments if present (even for partial jobs)
     if (output.transcript && output.transcript.segments.length > 0) {
       const segRows = output.transcript.segments.map((s) => ({
         lecture_id: lecture.id,
@@ -380,33 +476,37 @@ export async function processJob(
         .gte("segment_index", segRows.length);
     }
 
-    // Persist notes + glossary + verification report
-    const tocMarkdown = buildTableOfContents(output.notes.notesMarkdown);
-    const { error: notesErr } = await supabase.from("notes").upsert(
-      {
-        lecture_id: lecture.id,
-        notes_markdown: output.notes.notesMarkdown,
-        toc_markdown: tocMarkdown,
-        excluded_markdown: output.notes.excludedMarkdown,
-        glossary: output.notes.glossary,
-        chunk_records: output.notes.chunkRecords,
-        verification_report: output.verification,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "lecture_id" }
-    );
-    if (notesErr) throw new Error(`Failed saving notes: ${notesErr.message}`);
+    // Persist notes + glossary + verification report when notes were produced
+    if (output.notes) {
+      const tocMarkdown = buildTableOfContents(output.notes.notesMarkdown);
+      const { error: notesErr } = await supabase.from("notes").upsert(
+        {
+          lecture_id: lecture.id,
+          notes_markdown: output.notes.notesMarkdown,
+          toc_markdown: tocMarkdown,
+          excluded_markdown: output.notes.excludedMarkdown,
+          glossary: output.notes.glossary,
+          chunk_records: output.notes.chunkRecords,
+          verification_report: output.verification ?? {},
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "lecture_id" }
+      );
+      if (notesErr) throw new Error(`Failed saving notes: ${notesErr.message}`);
+    }
 
-    // Persist practice questions & quiz
-    const { error: quizErr } = await supabase.from("quizzes").insert({
-      lecture_id: lecture.id,
-      title: output.quiz.title,
-      difficulty_filter: output.quiz.difficulty_filter,
-      topic_filter: output.quiz.topic_filter ?? null,
-      practice_questions: output.practiceQuestions.questions,
-      quiz_payload: output.quiz,
-    });
-    if (quizErr) throw new Error(`Failed saving quiz: ${quizErr.message}`);
+    // Persist practice questions & quiz when generated
+    if (output.quiz && output.practiceQuestions) {
+      const { error: quizErr } = await supabase.from("quizzes").insert({
+        lecture_id: lecture.id,
+        title: output.quiz.title,
+        difficulty_filter: output.quiz.difficulty_filter,
+        topic_filter: output.quiz.topic_filter ?? null,
+        practice_questions: output.practiceQuestions.questions,
+        quiz_payload: output.quiz,
+      });
+      if (quizErr) throw new Error(`Failed saving quiz: ${quizErr.message}`);
+    }
 
     // Update lecture summary fields
     await supabase
@@ -421,10 +521,48 @@ export async function processJob(
       })
       .eq("id", lecture.id);
 
+    // Persist model health summary in job_events
+    if (output.modelHealth && output.modelHealth.length > 0) {
+      const summaryLine = output.modelHealth
+        .map((m) => `${m.key}=${m.healthy ? "healthy" : "unhealthy"}`)
+        .join(", ");
+      await recordJobEvent(
+        supabase,
+        job.id,
+        lecture.id,
+        "llm_health",
+        `Model health summary: ${summaryLine}`,
+        "info",
+        { model_health: output.modelHealth }
+      );
+    }
+
+    if (output.partial) {
+      const failedStep = output.failedStep ?? "notes";
+      const reason = output.failureReason ?? "LLM stage failed; transcript saved.";
+      await recordJobEvent(
+        supabase,
+        job.id,
+        lecture.id,
+        failedStep,
+        `Partial completion: step '${failedStep}' failed (${reason}). Transcript saved.`,
+        "error",
+        { failed_step: failedStep }
+      );
+      await updateJobStatus(supabase, job.id, {
+        status: "partial",
+        current_step: `partial:${failedStep}`,
+        error_message: reason,
+        checkpoint_state: { failed_step: failedStep },
+      });
+      return output;
+    }
+
     await updateJobStatus(supabase, job.id, {
       status: "completed",
       current_step: "completed",
       progress_pct: 100,
+      checkpoint_state: {},
       completed_at: new Date().toISOString(),
     });
     await recordJobEvent(supabase, job.id, lecture.id, "completed", "Lecture processing completed.");

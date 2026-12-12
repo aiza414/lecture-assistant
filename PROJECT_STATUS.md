@@ -16,9 +16,18 @@
 - **Part C (Complete)**: Added `supabase/migrations/002_free_tier_and_quota.sql` (`media_path`, `media_deleted_at`, `waiting_quota` status, Urdu/English `lectures` constraints) and `waiting_quota` schema status.
 - **Part D (Complete)**: Switched language/script support from Hindi/Devanagari to Urdu/English (`ur`, `en`, `mixed`; `mixed`, `english`, `urdu`) with legacy normalization (`normalizeLanguageHint`, `normalizeScriptPreference`), updated Whisper/LLM prompts, Web UI selectors, and tests.
 - **Part E (Complete)**: Added `tests/freeTierAndQuota.test.ts` (quota pacing, cleanup, Urdu/English schema & normalization) and updated `.env.example` and `README.md` with migration 002, `MEDIA_RETENTION`, `GROQ_HOURLY_AUDIO_SEC`, `worker:cleanup`, and Urdu/English options.
+- **LLM Reliability & Partial Recovery (Complete)**:
+  - Fixed empty/reasoning responses (`finish_reason="length"` single `max_tokens` doubling retry, default `4000` / `8000` for notes, never using reasoning text), capped retries at 3 (`1s, 3s, 8s` backoff), and added a 10-minute in-memory circuit breaker persisted to `job_events` (`llm_health`).
+  - Added Groq chat (`GROQ_LLM_MODEL`, default `llama-3.3-70b-versatile`) as default fallback (`OPENROUTER_MODEL` -> Groq -> `OPENROUTER_FALLBACK_MODEL`) with 429 `retry-after` waiting and job-start model health check.
+  - Merged segment classification + correction into one ~2000-word window call (skipping correction on high-confidence Whisper segments), defaulted verification OFF for lectures > 60 minutes (`VERIFY_LONG=true` to enable), and enforced `"Return ONLY JSON"` + zod/local/LLM repair.
+  - Added `partial` job status (`shared/`, `supabase/migrations/003_partial_status.sql`), saved transcript + `failed_step` on LLM failure, added `"Retry notes"` in the Web UI, and logged per-step `duration_ms` timings to `job_events`.
 
 ## Next
-1. **User Action**: Run `supabase/migrations/002_free_tier_and_quota.sql` in the Supabase SQL Editor (and `supabase/schema.sql` if initializing a fresh DB).
+1. **User Action**: Run `supabase/migrations/003_partial_status.sql` in the Supabase SQL Editor (and `002_free_tier_and_quota.sql` / `schema.sql` if not already applied).
+
+## Run Notes (Step Timing)
+- Every pipeline step (`llm_health_check`, `term_hints`, `prepare_audio`, `transcribe`, `classify_and_correct`, `chunk`, `notes`, `quiz`, `verify`) logs a `timing:<step>` event to `job_events` with `metadata: { step_name, duration_ms, step_status }` and a final `llm_health` summary event.
+- CLI runs also print `stepTimings` in the JSON summary output.
 
 ## Run Commands
 - `node test-keys.mjs`

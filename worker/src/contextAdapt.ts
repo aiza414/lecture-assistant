@@ -1,11 +1,14 @@
 import {
   ContextAdaptationTermsSchema,
   formatTimestamp,
+  SegmentClassifyAndCorrectBatchSchema,
   TranscriptCorrectionBatchSchema,
+  type SegmentClassificationItem,
   type TranscriptCorrectionItem,
   type TranscriptSegment,
 } from "@lecture-assistant/shared";
 import type { CheckpointAdapter } from "./checkpoint.js";
+import type { ClassifiedSegmentsResult } from "./classify.js";
 import type { OpenRouterClient } from "./llmClient.js";
 
 const PASS1_SYSTEM_PROMPT = [
@@ -258,6 +261,228 @@ export async function correctTranscriptWindows(
 
   if (ckpt) {
     await ckpt.saveJson("corrected_segments.json", result);
+  }
+  return result;
+}
+
+const IMPORTANT_HINT_RE = /\b(exam|important|star mark|deadline|assignment|quiz|midterm|final|remember this|bahut important)\b/i;
+
+const MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT = [
+  "You are an expert academic transcript editor performing BOTH segment classification AND context-adapted post-ASR correction in ONE pass.",
+  "You receive a TARGET window (~2000 words) of timestamped segments, optional NEIGHBORING context segments, and the lecture's TECHNICAL TERMS list.",
+  "For EVERY target segment index, return an entry in `items`:",
+  "- classification: 'lecture_content' (teaching, examples, formulas, definitions, Q&A about subject), 'administrative' (roll call, deadlines, syllabus logistics, mic checks, breaks), 'off_topic' (jokes, unrelated chatter), or 'unclear' (unintelligible/garbled speech).",
+  "- is_important_callout: true if it is an exam hint, deadline, or 'this is important' / 'star mark' emphasis (even if administrative like an exam deadline!).",
+  "- possible_misstatement: true ONLY if the statement clearly contradicts well-established basic facts without altering spoken words.",
+  "For `corrections`, ONLY check segments NOT marked [HIGH_ASR_CONF]:",
+  "1. Fix likely ASR mis-hearings ONLY when surrounding context and Technical Terms strongly support the fix.",
+  "2. Assign confidence between 0.0 and 1.0. If unsure, return confidence < 0.8 or omit the segment.",
+  "3. NEVER rewrite phrasing stylistically, NEVER guess unclear speech (mark classification='unclear' instead), and NEVER invent content for silence gaps.",
+  "Return ONLY JSON matching `{ \"items\": [{ \"index\": number, \"classification\": string, \"is_important_callout\": boolean, \"possible_misstatement\": boolean, \"reason\": string }], \"corrections\": [{ \"index\": number, \"corrected_text\": string, \"confidence\": number, \"reason\": string }] }`.",
+].join("\n");
+
+export function isHighWhisperConfidence(seg: TranscriptSegment): boolean {
+  if (typeof seg.whisper_avg_logprob !== "number") return false;
+  if (seg.flags.includes("low_confidence_negation")) return false;
+  const noSpeechOk =
+    seg.whisper_no_speech_prob === undefined || seg.whisper_no_speech_prob <= 0.15;
+  return seg.whisper_avg_logprob >= -0.35 && noSpeechOk;
+}
+
+function splitSpeechIndicesIntoWordWindows(
+  segments: TranscriptSegment[],
+  speechIndices: number[],
+  targetWords: number
+): number[][] {
+  const windows: number[][] = [];
+  let current: number[] = [];
+  let currentWords = 0;
+
+  for (const idx of speechIndices) {
+    const wc = segments[idx].text.trim().split(/\s+/).filter(Boolean).length;
+    if (current.length > 0 && currentWords + wc > targetWords) {
+      windows.push(current);
+      current = [idx];
+      currentWords = wc;
+    } else {
+      current.push(idx);
+      currentWords += wc;
+    }
+  }
+  if (current.length > 0) {
+    windows.push(current);
+  }
+  return windows;
+}
+
+/**
+ * Merged single-pass classification and mis-hearing correction per ~2000-word window.
+ * Skips correction for segments where Whisper confidence is already high.
+ */
+export async function classifyAndCorrectTranscriptWindows(
+  segments: TranscriptSegment[],
+  termHints: string[],
+  llm: OpenRouterClient,
+  options?: {
+    checkpoint?: CheckpointAdapter;
+    targetWindowWords?: number;
+    neighborOverlap?: number;
+    confidenceThreshold?: number;
+    onProgress?: (msg: string) => void;
+  }
+): Promise<ClassifiedSegmentsResult> {
+  const ckpt = options?.checkpoint;
+  if (ckpt) {
+    const cached = await ckpt.loadJson<ClassifiedSegmentsResult>("classified_segments.json");
+    if (cached) return cached;
+  }
+
+  const targetWindowWords = options?.targetWindowWords ?? 2000;
+  const neighborOverlap = options?.neighborOverlap ?? 3;
+  const confidenceThreshold = options?.confidenceThreshold ?? 0.8;
+
+  const updated: TranscriptSegment[] = segments.map((s) => ({
+    ...s,
+    original_text: s.original_text ?? s.text,
+  }));
+
+  const speechIndices = updated
+    .map((s, idx) => (s.is_silence_gap ? -1 : idx))
+    .filter((idx) => idx !== -1);
+
+  if (speechIndices.length > 0) {
+    const windows = splitSpeechIndicesIntoWordWindows(updated, speechIndices, targetWindowWords);
+    let speechCursor = 0;
+
+    for (let winIdx = 0; winIdx < windows.length; winIdx++) {
+      const targetIndices = windows[winIdx];
+      const ckptKey = `classify_correct/win_${String(winIdx).padStart(4, "0")}.json`;
+      let payload: {
+        items: SegmentClassificationItem[];
+        corrections: TranscriptCorrectionItem[];
+      } | null = null;
+
+      if (ckpt) {
+        payload = await ckpt.loadJson(ckptKey);
+      }
+
+      if (!payload) {
+        const prevIndices = speechIndices.slice(
+          Math.max(0, speechCursor - neighborOverlap),
+          speechCursor
+        );
+        const nextStart = speechCursor + targetIndices.length;
+        const nextIndices = speechIndices.slice(nextStart, nextStart + neighborOverlap);
+
+        const formatContext = (idxs: number[]) =>
+          idxs
+            .map((idx) => `[${idx}] (${formatTimestamp(updated[idx].start_sec)}) ${updated[idx].text}`)
+            .join("\n");
+
+        const formatTarget = (idxs: number[]) =>
+          idxs
+            .map((idx) => {
+              const s = updated[idx];
+              const highTag = isHighWhisperConfidence(s) ? " [HIGH_ASR_CONF]" : "";
+              return `[${idx}] (${formatTimestamp(s.start_sec)})${highTag} ${s.text}`;
+            })
+            .join("\n");
+
+        const resp = await llm.completeJson(
+          [
+            { role: "system", content: MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT },
+            {
+              role: "user",
+              content: [
+                `Technical Terms: ${termHints.slice(0, 60).join(", ") || "None"}`,
+                prevIndices.length > 0 ? `\nPREVIOUS CONTEXT:\n${formatContext(prevIndices)}` : "",
+                `\nTARGET SEGMENTS:\n${formatTarget(targetIndices)}`,
+                nextIndices.length > 0 ? `\nFOLLOWING CONTEXT:\n${formatContext(nextIndices)}` : "",
+              ].join("\n"),
+            },
+          ],
+          SegmentClassifyAndCorrectBatchSchema,
+          {
+            schemaName: "SegmentClassifyAndCorrectBatch",
+            schemaHint:
+              '{ "items": [{ "index": 0, "classification": "lecture_content", "is_important_callout": false, "possible_misstatement": false, "reason": "" }], "corrections": [{ "index": 0, "corrected_text": "...", "confidence": 0.92, "reason": "..." }] }',
+            temperature: 0.0,
+            maxTokens: 4000,
+          }
+        );
+
+        payload = { items: resp.items, corrections: resp.corrections };
+        if (ckpt) await ckpt.saveJson(ckptKey, payload);
+      }
+
+      speechCursor += targetIndices.length;
+
+      const corrByIndex = new Map(payload.corrections.map((c) => [c.index, c]));
+      const classByIndex = new Map(payload.items.map((it) => [it.index, it]));
+
+      for (const idx of targetIndices) {
+        let seg = updated[idx];
+        // Skip correction when Whisper confidence is high
+        if (!isHighWhisperConfidence(seg)) {
+          seg = applyCorrectionIfConfident(seg, corrByIndex.get(idx), confidenceThreshold);
+        }
+
+        const match = classByIndex.get(idx);
+        if (match) {
+          seg.classification = match.classification;
+          seg.is_important_callout =
+            match.is_important_callout || IMPORTANT_HINT_RE.test(seg.text);
+          if (match.possible_misstatement) {
+            if (!seg.flags.includes("possible_misstatement")) {
+              seg.flags.push("possible_misstatement");
+            }
+            if (!seg.text.includes("(possible misstatement or transcription error)")) {
+              seg.text = `${seg.text} (possible misstatement or transcription error)`;
+            }
+          }
+          if (match.classification === "unclear" && !seg.text.includes("[unclear at ")) {
+            seg.text = `[unclear at ${formatTimestamp(seg.start_sec)}]`;
+          }
+        } else if (IMPORTANT_HINT_RE.test(seg.text)) {
+          seg.is_important_callout = true;
+        }
+
+        if (
+          seg.flags.includes("low_confidence_negation") &&
+          !seg.text.includes("[low-confidence negation]")
+        ) {
+          seg.text = `${seg.text} [low-confidence negation]`;
+        }
+        updated[idx] = seg;
+      }
+    }
+  }
+
+  const includedSegments: TranscriptSegment[] = [];
+  const excludedSegments: TranscriptSegment[] = [];
+  for (const seg of updated) {
+    if (seg.is_silence_gap) {
+      includedSegments.push(seg);
+      continue;
+    }
+    const isAdminOrOffTopic =
+      seg.classification === "administrative" || seg.classification === "off_topic";
+    if (isAdminOrOffTopic && !seg.is_important_callout) {
+      excludedSegments.push(seg);
+    } else {
+      includedSegments.push(seg);
+    }
+  }
+
+  const result: ClassifiedSegmentsResult = {
+    includedSegments,
+    excludedSegments,
+    allSegments: updated,
+  };
+
+  if (ckpt) {
+    await ckpt.saveJson("corrected_segments.json", updated);
+    await ckpt.saveJson("classified_segments.json", result);
   }
   return result;
 }

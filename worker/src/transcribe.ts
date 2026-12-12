@@ -241,6 +241,8 @@ export function filterAndCleanGroqSegments(
       flags,
       is_silence_gap: false,
       whisper_model: whisperModel,
+      ...(typeof seg.avg_logprob === "number" ? { whisper_avg_logprob: seg.avg_logprob } : {}),
+      ...(typeof seg.no_speech_prob === "number" ? { whisper_no_speech_prob: seg.no_speech_prob } : {}),
     });
   }
 

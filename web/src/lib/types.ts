@@ -46,6 +46,7 @@ export interface JobRow {
   } | null;
   checkpoint_state?: {
     resume_at?: string;
+    failed_step?: string;
   } | null;
   error_message: string | null;
   attempts: number;
@@ -65,6 +66,11 @@ export interface JobEventRow {
   metadata?: {
     resume_at?: string;
     eta_hhmm?: string;
+    failed_step?: string;
+    duration_ms?: number;
+    step_name?: string;
+    step_status?: string;
+    model_health?: unknown;
   } | null;
   created_at: string;
 }

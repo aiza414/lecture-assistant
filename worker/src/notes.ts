@@ -199,7 +199,7 @@ export async function generateNotesMapReduce(
         schemaName: "ChunkNotesOutput",
         schemaHint: '{ "topics_covered": ["..."], "markdown_notes": "## Topic (00:00:10)\\n..." }',
         temperature: 0.15,
-        maxTokens: 6000,
+        maxTokens: 8000,
       }
     );
 

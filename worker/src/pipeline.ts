@@ -16,17 +16,36 @@ import {
 import { prepareSpeechAudio, type PreparedAudio } from "./audio.js";
 import { FileCheckpointStore, type CheckpointAdapter } from "./checkpoint.js";
 import { chunkPlainText, chunkTranscript, type TextChunk } from "./chunker.js";
-import { classifySegments } from "./classify.js";
 import { loadSettings, type WorkerSettings } from "./config.js";
-import { correctTranscriptWindows, extractLectureTermHints } from "./contextAdapt.js";
+import {
+  classifyAndCorrectTranscriptWindows,
+  extractLectureTermHints,
+} from "./contextAdapt.js";
 import { extractTextFromDocument } from "./documents.js";
 import { resolveUrlInput, type VideoExtractor } from "./inputRouter.js";
-import { OpenRouterClient } from "./llmClient.js";
+import {
+  OpenRouterClient,
+  type ModelHealthRecord,
+  type ModelHealthSummaryItem,
+} from "./llmClient.js";
 import { generateNotesMapReduce, type NotesBundle } from "./notes.js";
 import { generatePracticeQuestions, generateQuiz } from "./quiz.js";
 import type { GroqQuotaTracker } from "./quota.js";
-import { transcribePieces, type QuotaPauseInfo, type TranscriptResult } from "./transcribe.js";
+import {
+  inspectScript,
+  transcribePieces,
+  type QuotaPauseInfo,
+  type TranscriptResult,
+} from "./transcribe.js";
 import { verifyGroundingInBatches } from "./verify.js";
+
+export type PipelineStep = "classify_and_correct" | "notes" | "quiz" | "verify";
+
+export interface StepTiming {
+  step: string;
+  durationMs: number;
+  status: "completed" | "skipped" | "failed";
+}
 
 export interface PipelineOptions {
   title?: string;
@@ -43,6 +62,7 @@ export interface PipelineOptions {
   minChunkWords?: number;
   targetChunkWords?: number;
   maxChunkWords?: number;
+  resumeFromStep?: PipelineStep;
 }
 
 export interface PipelineOutput {
@@ -51,30 +71,105 @@ export interface PipelineOutput {
   sourceKind: string;
   sourceText: string;
   termHints: string[];
-  notes: NotesBundle;
-  practiceQuestions: PracticeQuestionsPayload;
-  quiz: QuizPayload;
-  verification: VerificationReport;
+  notes: NotesBundle | null;
+  practiceQuestions: PracticeQuestionsPayload | null;
+  quiz: QuizPayload | null;
+  verification: VerificationReport | null;
   notices: string[];
   transcript: TranscriptResult | null;
+  partial?: boolean;
+  failedStep?: PipelineStep;
+  failureReason?: string;
+  stepTimings: StepTiming[];
+  modelHealth?: ModelHealthSummaryItem[];
 }
 
 function buildLlm(
   settings: WorkerSettings,
   notices: string[],
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  healthMap?: Map<string, ModelHealthRecord>
 ): OpenRouterClient {
   return new OpenRouterClient({
     apiKey: settings.openrouterApiKey,
     primaryModel: settings.openrouterModel,
     fallbackModel: settings.openrouterFallbackModel,
+    groqApiKey: settings.groqApiKey,
+    groqModel: settings.groqLlmModel,
     minIntervalMs: settings.llmMinIntervalMs,
     maxRetries: settings.llmMaxRetries,
+    healthMap,
     onNotice: (msg) => {
       notices.push(msg);
       onProgress?.(`[NOTICE] ${msg}`);
     },
   });
+}
+
+async function runTimedStep<T>(
+  step: string,
+  stepTimings: StepTiming[],
+  onStepTiming: ((timing: StepTiming) => Promise<void> | void) | undefined,
+  fn: () => Promise<{ value: T; status?: "completed" | "skipped" }>
+): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    const res = await fn();
+    const timing: StepTiming = {
+      step,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      status: res.status ?? "completed",
+    };
+    stepTimings.push(timing);
+    await onStepTiming?.(timing);
+    return res.value;
+  } catch (err) {
+    const timing: StepTiming = {
+      step,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      status: "failed",
+    };
+    stepTimings.push(timing);
+    await onStepTiming?.(timing);
+    throw err;
+  }
+}
+
+function getTranscriptDurationSec(transcript: TranscriptResult | null): number {
+  if (!transcript || transcript.segments.length === 0) return 0;
+  return transcript.segments.reduce((max, s) => Math.max(max, s.end_sec), 0);
+}
+
+function reconstructTranscriptFromSegments(
+  segments: TranscriptSegment[],
+  scriptPref: ScriptPreference
+): TranscriptResult {
+  const sorted = [...segments].sort((a, b) => a.index - b.index);
+  const speechText = sorted
+    .filter((s) => !s.is_silence_gap)
+    .map((s) => s.text)
+    .join(" ");
+  const stats = inspectScript(speechText);
+  const modelsUsed = [
+    ...new Set(sorted.map((s) => s.whisper_model).filter((m): m is string => Boolean(m))),
+  ];
+  const fullText = sorted
+    .map((s) => (s.is_silence_gap ? s.text : `[${formatTimestamp(s.start_sec)}] ${s.text}`))
+    .join("\n");
+  return {
+    segments: sorted,
+    fullText,
+    scriptStats: {
+      urduChars: stats.urduChars,
+      latinChars: stats.latinChars,
+      detectedMode: stats.mode,
+      normalizedMode: scriptPref,
+    },
+    modelsUsed,
+    fallbackUsed: false,
+    warnings: [],
+    hasMissingVisualCue: sorted.some((s) => s.is_silence_gap),
+  };
 }
 
 async function resolveReferenceText(
@@ -104,6 +199,18 @@ async function resolveReferenceText(
   return parts.join("\n\n").trim();
 }
 
+const STEP_RANK: Record<PipelineStep, number> = {
+  classify_and_correct: 0,
+  notes: 1,
+  quiz: 2,
+  verify: 3,
+};
+
+function shouldSkipStep(resumeFromStep: PipelineStep | undefined, step: PipelineStep): boolean {
+  if (!resumeFromStep) return false;
+  return STEP_RANK[step] < STEP_RANK[resumeFromStep];
+}
+
 async function runLlmStages(params: {
   sourceText: string;
   sourceKind: string;
@@ -117,10 +224,14 @@ async function runLlmStages(params: {
   runId: string;
   notices: string[];
   transcript: TranscriptResult | null;
-  llm?: OpenRouterClient;
+  llm: OpenRouterClient;
   onProgress?: (msg: string) => void;
+  onStepTiming?: (timing: StepTiming) => Promise<void> | void;
+  stepTimings: StepTiming[];
   stepOffset: number;
   totalSteps: number;
+  existingNotes?: NotesBundle | null;
+  existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
 }): Promise<PipelineOutput> {
   const {
     sourceText,
@@ -135,56 +246,166 @@ async function runLlmStages(params: {
     runId,
     notices,
     transcript,
+    llm,
     onProgress,
+    onStepTiming,
+    stepTimings,
     stepOffset,
     totalSteps,
   } = params;
 
-  const llm = params.llm ?? buildLlm(settings, notices, onProgress);
+  const resumeFrom = options.resumeFromStep;
+  const getHealth = () =>
+    typeof llm.getHealthSummary === "function" ? llm.getHealthSummary() : undefined;
 
-  onProgress?.(`[${stepOffset + 1}/${totalSteps}] Generating detailed study notes & glossary...`);
-  const notes = await generateNotesMapReduce(chunks, llm, {
-    checkpoint: ckpt,
-    lectureTitle: options.title ?? "Lecture Study Notes",
-    subject: options.subject ?? "",
-    language: options.language ?? "mixed",
-    technicalTerms: termHints,
-    sourceKind,
-    excludedSegments,
-    hasMissingVisualCue,
-    onProgress,
-  });
+  let notes: NotesBundle | null = null;
+  let practiceQuestions: PracticeQuestionsPayload | null = null;
+  let quiz: QuizPayload | null = null;
+  let verification: VerificationReport | null = null;
 
-  onProgress?.(
-    `[${stepOffset + 2}/${totalSteps}] Generating practice questions & interactive quiz from finished notes...`
-  );
-  const numQuestions = Math.max(3, Math.min(options.numQuestions ?? 6, 15));
-  const practiceQuestions = await generatePracticeQuestions(notes.notesMarkdown, llm, {
-    checkpoint: ckpt,
-    numQuestions: Math.min(numQuestions, 8),
-    difficulty: options.difficulty ?? "mixed",
-    topic: options.topic,
-  });
+  try {
+    onProgress?.(`[${stepOffset + 1}/${totalSteps}] Generating detailed study notes & glossary...`);
+    notes = await runTimedStep("notes", stepTimings, onStepTiming, async () => {
+      if (shouldSkipStep(resumeFrom, "notes") && params.existingNotes) {
+        return { value: params.existingNotes, status: "skipped" };
+      }
+      const value = await generateNotesMapReduce(chunks, llm, {
+        checkpoint: ckpt,
+        lectureTitle: options.title ?? "Lecture Study Notes",
+        subject: options.subject ?? "",
+        language: options.language ?? "mixed",
+        technicalTerms: termHints,
+        sourceKind,
+        excludedSegments,
+        hasMissingVisualCue,
+        onProgress,
+      });
+      return { value, status: "completed" };
+    });
+  } catch (err) {
+    const failureReason = err instanceof Error ? err.message : String(err);
+    onProgress?.(`[NOTICE] Step 'notes' failed; saving partial progress (${failureReason}).`);
+    return {
+      runId,
+      runDir: ckpt.runDir,
+      sourceKind,
+      sourceText,
+      termHints,
+      notes: null,
+      practiceQuestions: null,
+      quiz: null,
+      verification: null,
+      notices,
+      transcript,
+      partial: true,
+      failedStep: "notes",
+      failureReason,
+      stepTimings,
+      modelHealth: getHealth(),
+    };
+  }
 
-  const quiz = await generateQuiz(notes.notesMarkdown, llm, {
-    checkpoint: ckpt,
-    numQuestions,
-    difficulty: options.difficulty ?? "mixed",
-    topic: options.topic,
-  });
+  try {
+    onProgress?.(
+      `[${stepOffset + 2}/${totalSteps}] Generating practice questions & interactive quiz from finished notes...`
+    );
+    const numQuestions = Math.max(3, Math.min(options.numQuestions ?? 6, 15));
+    const quizPair = await runTimedStep("quiz", stepTimings, onStepTiming, async () => {
+      if (shouldSkipStep(resumeFrom, "quiz") && params.existingQuiz) {
+        return { value: params.existingQuiz, status: "skipped" };
+      }
+      const pq = await generatePracticeQuestions(notes.notesMarkdown, llm, {
+        checkpoint: ckpt,
+        numQuestions: Math.min(numQuestions, 8),
+        difficulty: options.difficulty ?? "mixed",
+        topic: options.topic,
+      });
+      const qz = await generateQuiz(notes.notesMarkdown, llm, {
+        checkpoint: ckpt,
+        numQuestions,
+        difficulty: options.difficulty ?? "mixed",
+        topic: options.topic,
+      });
+      return { value: { practiceQuestions: pq, quiz: qz }, status: "completed" };
+    });
+    practiceQuestions = quizPair.practiceQuestions;
+    quiz = quizPair.quiz;
+  } catch (err) {
+    const failureReason = err instanceof Error ? err.message : String(err);
+    onProgress?.(`[NOTICE] Step 'quiz' failed; saving partial progress (${failureReason}).`);
+    return {
+      runId,
+      runDir: ckpt.runDir,
+      sourceKind,
+      sourceText,
+      termHints,
+      notes,
+      practiceQuestions: null,
+      quiz: null,
+      verification: null,
+      notices,
+      transcript,
+      partial: true,
+      failedStep: "quiz",
+      failureReason,
+      stepTimings,
+      modelHealth: getHealth(),
+    };
+  }
 
-  onProgress?.(`[${stepOffset + 3}/${totalSteps}] Verifying notes, glossary, and quiz grounding in batches...`);
-  const verification = await verifyGroundingInBatches(
-    sourceText,
-    notes.notesMarkdown,
-    notes.glossary,
-    quiz,
-    llm,
-    {
-      checkpoint: ckpt,
-      onProgress,
-    }
-  );
+  try {
+    onProgress?.(`[${stepOffset + 3}/${totalSteps}] Verifying notes, glossary, and quiz grounding in batches...`);
+    verification = await runTimedStep("verify", stepTimings, onStepTiming, async () => {
+      const durationSec = getTranscriptDurationSec(transcript);
+      if (durationSec > 3600 && !settings.verifyLong) {
+        const skippedReport: VerificationReport = {
+          status: "skipped",
+          grounded: true,
+          grounding_score: 1.0,
+          checked_claims_count: 0,
+          flagged_items: [],
+          summary:
+            "Verification skipped by default for lectures longer than 60 minutes (set VERIFY_LONG=true to enable).",
+        };
+        await ckpt.saveJson("verification.json", skippedReport);
+        onProgress?.(skippedReport.summary);
+        return { value: skippedReport, status: "skipped" };
+      }
+      const report = await verifyGroundingInBatches(
+        sourceText,
+        notes.notesMarkdown,
+        notes.glossary,
+        quiz,
+        llm,
+        {
+          checkpoint: ckpt,
+          onProgress,
+        }
+      );
+      return { value: report, status: report.status === "skipped" ? "skipped" : "completed" };
+    });
+  } catch (err) {
+    const failureReason = err instanceof Error ? err.message : String(err);
+    onProgress?.(`[NOTICE] Step 'verify' failed; saving partial progress (${failureReason}).`);
+    return {
+      runId,
+      runDir: ckpt.runDir,
+      sourceKind,
+      sourceText,
+      termHints,
+      notes,
+      practiceQuestions,
+      quiz,
+      verification: null,
+      notices,
+      transcript,
+      partial: true,
+      failedStep: "verify",
+      failureReason,
+      stepTimings,
+      modelHealth: getHealth(),
+    };
+  }
 
   return {
     runId,
@@ -198,6 +419,9 @@ async function runLlmStages(params: {
     verification,
     notices,
     transcript,
+    partial: false,
+    stepTimings,
+    modelHealth: getHealth(),
   };
 }
 
@@ -207,12 +431,17 @@ export async function runAudioPipeline(
     settings?: WorkerSettings;
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
+    onStepTiming?: (timing: StepTiming) => Promise<void> | void;
     checkpoint?: CheckpointAdapter;
     existingSegments?: TranscriptSegment[];
+    existingNotes?: NotesBundle | null;
+    existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
     quotaTracker?: GroqQuotaTracker;
     onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
     onQuotaResume?: () => Promise<void> | void;
     onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
   }
 ): Promise<PipelineOutput> {
   const settings = params?.settings ?? loadSettings();
@@ -221,63 +450,100 @@ export async function runAudioPipeline(
   const runDir = path.join(settings.workDir, runId);
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
   const notices: string[] = [];
+  const stepTimings: StepTiming[] = [];
   const onProgress = params?.onProgress;
-  const llm = buildLlm(settings, notices, onProgress);
+  const onStepTiming = params?.onStepTiming;
+  const llm = params?.llm ?? buildLlm(settings, notices, onProgress, params?.healthMap);
 
-  onProgress?.(`[1/8] Context Pass 1: Extracting lecture technical term hints...`);
-  const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
-  const termHints = await extractLectureTermHints({
-    title: options.title,
-    subject: options.subject,
-    referenceText: refText,
-    userTerms: options.technicalTerms,
-    llm,
-    checkpoint: ckpt,
+  if (!params?.llm && typeof llm.checkHealthAndSelectPrimary === "function") {
+    await runTimedStep("llm_health_check", stepTimings, onStepTiming, async () => {
+      await llm.checkHealthAndSelectPrimary();
+      return { value: undefined, status: "completed" };
+    });
+  }
+
+  onProgress?.(`[1/7] Context Pass 1: Extracting lecture technical term hints...`);
+  const termHints = await runTimedStep("term_hints", stepTimings, onStepTiming, async () => {
+    const cached = await ckpt.loadJson<string[]>("term_hints.json");
+    if (cached) return { value: cached, status: "skipped" };
+    const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
+    const hints = await extractLectureTermHints({
+      title: options.title,
+      subject: options.subject,
+      referenceText: refText,
+      userTerms: options.technicalTerms,
+      llm,
+      checkpoint: ckpt,
+    });
+    return { value: hints, status: "completed" };
   });
   onProgress?.(`Prepared ${termHints.length} lecture term hint(s).`);
 
-  onProgress?.(`[2/8] Probing media, extracting 16 kHz mono audio, and detecting speech regions...`);
-  let prepared = await ckpt.loadJson<PreparedAudio>("prepared_audio.json");
-  const piecesExist =
-    prepared !== null && prepared.pieces.every((p) => fs.existsSync(p.path));
-  if (prepared && piecesExist) {
-    onProgress?.(
-      `Resumed ${prepared.pieces.length} speech piece(s) and ${prepared.silenceGaps.length} long silence gap(s).`
+  // On partial retry (or if transcript.json already exists), skip audio prep & Whisper transcription
+  let transcript = await ckpt.loadJson<TranscriptResult>("transcript.json");
+  if (!transcript && options.resumeFromStep && (params?.existingSegments?.length ?? 0) > 0) {
+    transcript = reconstructTranscriptFromSegments(
+      params!.existingSegments!,
+      normalizeScriptPreference(options.scriptPreference)
     );
-  } else {
-    prepared = await prepareSpeechAudio(mediaPath, ckpt.runDir, {
-      noiseDb: settings.silenceNoiseDb,
-      minSilenceDurationSec: settings.silenceMinDurationSec,
-      maxPieceSec: settings.maxSpeechPieceSec,
-      longGapThresholdSec: settings.longGapThresholdSec,
-    });
-    await ckpt.saveJson("prepared_audio.json", prepared);
-    onProgress?.(
-      `Prepared ${prepared.pieces.length} speech piece(s) (<= ${settings.maxSpeechPieceSec}s) and ${prepared.silenceGaps.length} silence gap(s) > ${settings.longGapThresholdSec}s.`
-    );
+    await ckpt.saveJson("transcript.json", transcript);
   }
 
-  onProgress?.(`[3/8] Context Pass 2: Transcribing speech pieces with Groq Whisper...`);
-  const transcript = await transcribePieces(prepared.pieces, prepared.silenceGaps, settings, {
-    checkpoint: ckpt,
-    language: normalizeLanguageHint(options.language),
-    customVocabulary: termHints,
-    scriptPreference: normalizeScriptPreference(options.scriptPreference),
-    existingSegments: params?.existingSegments,
-    quotaTracker: params?.quotaTracker,
-    onQuotaPause: params?.onQuotaPause,
-    onQuotaResume: params?.onQuotaResume,
-    onPieceSaved: params?.onPieceSaved,
-    onNotice: (msg) => {
-      notices.push(msg);
-      onProgress?.(`[NOTICE] ${msg}`);
-    },
-  });
-  onProgress?.(
-    `Transcription complete (${transcript.segments.length} segment(s); models: ${
-      transcript.modelsUsed.join(", ") || "none (silence only)"
-    }).`
-  );
+  if (transcript) {
+    stepTimings.push({ step: "prepare_audio", durationMs: 0, status: "skipped" });
+    stepTimings.push({ step: "transcribe", durationMs: 0, status: "skipped" });
+    await onStepTiming?.({ step: "prepare_audio", durationMs: 0, status: "skipped" });
+    await onStepTiming?.({ step: "transcribe", durationMs: 0, status: "skipped" });
+    onProgress?.(`Resumed saved transcript (${transcript.segments.length} segment(s)).`);
+  } else {
+    onProgress?.(`[2/7] Probing media, extracting 16 kHz mono audio, and detecting speech regions...`);
+    const prepared = await runTimedStep("prepare_audio", stepTimings, onStepTiming, async () => {
+      const existing = await ckpt.loadJson<PreparedAudio>("prepared_audio.json");
+      const piecesExist = existing !== null && existing.pieces.every((p) => fs.existsSync(p.path));
+      if (existing && piecesExist) {
+        onProgress?.(
+          `Resumed ${existing.pieces.length} speech piece(s) and ${existing.silenceGaps.length} long silence gap(s).`
+        );
+        return { value: existing, status: "skipped" };
+      }
+      const prep = await prepareSpeechAudio(mediaPath, ckpt.runDir, {
+        noiseDb: settings.silenceNoiseDb,
+        minSilenceDurationSec: settings.silenceMinDurationSec,
+        maxPieceSec: settings.maxSpeechPieceSec,
+        longGapThresholdSec: settings.longGapThresholdSec,
+      });
+      await ckpt.saveJson("prepared_audio.json", prep);
+      onProgress?.(
+        `Prepared ${prep.pieces.length} speech piece(s) (<= ${settings.maxSpeechPieceSec}s) and ${prep.silenceGaps.length} silence gap(s) > ${settings.longGapThresholdSec}s.`
+      );
+      return { value: prep, status: "completed" };
+    });
+
+    onProgress?.(`[3/7] Context Pass 2: Transcribing speech pieces with Groq Whisper...`);
+    transcript = await runTimedStep("transcribe", stepTimings, onStepTiming, async () => {
+      const res = await transcribePieces(prepared.pieces, prepared.silenceGaps, settings, {
+        checkpoint: ckpt,
+        language: normalizeLanguageHint(options.language),
+        customVocabulary: termHints,
+        scriptPreference: normalizeScriptPreference(options.scriptPreference),
+        existingSegments: params?.existingSegments,
+        quotaTracker: params?.quotaTracker,
+        onQuotaPause: params?.onQuotaPause,
+        onQuotaResume: params?.onQuotaResume,
+        onPieceSaved: params?.onPieceSaved,
+        onNotice: (msg) => {
+          notices.push(msg);
+          onProgress?.(`[NOTICE] ${msg}`);
+        },
+      });
+      return { value: res, status: "completed" };
+    });
+    onProgress?.(
+      `Transcription complete (${transcript.segments.length} segment(s); models: ${
+        transcript.modelsUsed.join(", ") || "none (silence only)"
+      }).`
+    );
+  }
 
   const hasSpeechSegments = transcript.segments.some((s) => !s.is_silence_gap);
   if (!hasSpeechSegments) {
@@ -344,35 +610,86 @@ export async function runAudioPipeline(
       verification,
       notices,
       transcript,
+      partial: false,
+      stepTimings,
+      modelHealth:
+        typeof llm.getHealthSummary === "function" ? llm.getHealthSummary() : undefined,
     };
   }
 
-  onProgress?.(`[4/8] Context Pass 3: Applying high-confidence windowed transcript corrections...`);
-  const correctedSegments = await correctTranscriptWindows(transcript.segments, termHints, llm, {
-    checkpoint: ckpt,
-    onProgress,
-  });
-  transcript.segments = correctedSegments;
-  transcript.fullText = correctedSegments
+  // Merged single-call classification + correction per ~2000-word window
+  let classified;
+  try {
+    onProgress?.(
+      `[4/7] Classifying & correcting transcript in ~2000-word windows (skipping high-confidence ASR)...`
+    );
+    classified = await runTimedStep("classify_and_correct", stepTimings, onStepTiming, async () => {
+      if (shouldSkipStep(options.resumeFromStep, "classify_and_correct")) {
+        const cached = await ckpt.loadJson<{
+          includedSegments: TranscriptSegment[];
+          excludedSegments: TranscriptSegment[];
+          allSegments: TranscriptSegment[];
+        }>("classified_segments.json");
+        if (cached) return { value: cached, status: "skipped" };
+        // Fallback: use transcript segments directly if retrying a later step without cached classification
+        return {
+          value: {
+            includedSegments: transcript.segments,
+            excludedSegments: [],
+            allSegments: transcript.segments,
+          },
+          status: "skipped",
+        };
+      }
+      const res = await classifyAndCorrectTranscriptWindows(transcript.segments, termHints, llm, {
+        checkpoint: ckpt,
+        onProgress,
+      });
+      return { value: res, status: "completed" };
+    });
+  } catch (err) {
+    const failureReason = err instanceof Error ? err.message : String(err);
+    onProgress?.(
+      `[NOTICE] Step 'classify_and_correct' failed; saving transcript and partial status (${failureReason}).`
+    );
+    return {
+      runId,
+      runDir: ckpt.runDir,
+      sourceKind: "audio",
+      sourceText: transcript.fullText,
+      termHints,
+      notes: null,
+      practiceQuestions: null,
+      quiz: null,
+      verification: null,
+      notices,
+      transcript,
+      partial: true,
+      failedStep: "classify_and_correct",
+      failureReason,
+      stepTimings,
+      modelHealth:
+        typeof llm.getHealthSummary === "function" ? llm.getHealthSummary() : undefined,
+    };
+  }
+
+  transcript.segments = classified.allSegments;
+  transcript.fullText = classified.allSegments
     .map((s) => (s.is_silence_gap ? s.text : `[${formatTimestamp(s.start_sec)}] ${s.text}`))
     .join("\n");
 
-  onProgress?.(`[5/8] Classifying segments (lecture content vs administrative / off-topic / unclear)...`);
-  const classified = await classifySegments(correctedSegments, llm, {
-    checkpoint: ckpt,
-    onProgress,
-  });
-
-  onProgress?.(`[6/8] Chunking lecture transcript at pauses and topic boundaries...`);
-  let chunks = await ckpt.loadJson<TextChunk[]>("chunks.json");
-  if (!chunks) {
-    chunks = chunkTranscript(classified.includedSegments, {
+  onProgress?.(`[5/7] Chunking lecture transcript at pauses and topic boundaries...`);
+  const chunks = await runTimedStep("chunk", stepTimings, onStepTiming, async () => {
+    const existing = await ckpt.loadJson<TextChunk[]>("chunks.json");
+    if (existing) return { value: existing, status: "skipped" };
+    const built = chunkTranscript(classified.includedSegments, {
       minWords: options.minChunkWords ?? 1500,
       targetWords: options.targetChunkWords ?? 2200,
       maxWords: options.maxChunkWords ?? 3000,
     });
-    await ckpt.saveJson("chunks.json", chunks);
-  }
+    await ckpt.saveJson("chunks.json", built);
+    return { value: built, status: "completed" };
+  });
   onProgress?.(`Created ${chunks.length} semantic chunk(s).`);
 
   return runLlmStages({
@@ -390,8 +707,12 @@ export async function runAudioPipeline(
     transcript,
     llm,
     onProgress,
-    stepOffset: 5,
-    totalSteps: 8,
+    onStepTiming,
+    stepTimings,
+    stepOffset: 4,
+    totalSteps: 7,
+    existingNotes: params?.existingNotes,
+    existingQuiz: params?.existingQuiz,
   });
 }
 
@@ -402,7 +723,12 @@ export async function runTextPipeline(
     settings?: WorkerSettings;
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
+    onStepTiming?: (timing: StepTiming) => Promise<void> | void;
     checkpoint?: CheckpointAdapter;
+    existingNotes?: NotesBundle | null;
+    existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
   }
 ): Promise<PipelineOutput> {
   const cleaned = rawText.trim();
@@ -417,32 +743,48 @@ export async function runTextPipeline(
   const runDir = path.join(settings.workDir, runId);
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
   const notices: string[] = [];
+  const stepTimings: StepTiming[] = [];
   const onProgress = params?.onProgress;
-  const llm = buildLlm(settings, notices, onProgress);
+  const onStepTiming = params?.onStepTiming;
+  const llm = params?.llm ?? buildLlm(settings, notices, onProgress, params?.healthMap);
+
+  if (!params?.llm && typeof llm.checkHealthAndSelectPrimary === "function") {
+    await runTimedStep("llm_health_check", stepTimings, onStepTiming, async () => {
+      await llm.checkHealthAndSelectPrimary();
+      return { value: undefined, status: "completed" };
+    });
+  }
 
   await ckpt.saveText("source.txt", cleaned);
 
   onProgress?.(`[1/5] Context Pass 1: Extracting lecture term hints...`);
-  const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
-  const termHints = await extractLectureTermHints({
-    title: options.title,
-    subject: options.subject,
-    referenceText: refText || cleaned.slice(0, 4000),
-    userTerms: options.technicalTerms,
-    llm,
-    checkpoint: ckpt,
+  const termHints = await runTimedStep("term_hints", stepTimings, onStepTiming, async () => {
+    const cached = await ckpt.loadJson<string[]>("term_hints.json");
+    if (cached) return { value: cached, status: "skipped" };
+    const refText = await resolveReferenceText(options, ckpt.runDir, notices, onProgress);
+    const hints = await extractLectureTermHints({
+      title: options.title,
+      subject: options.subject,
+      referenceText: refText || cleaned.slice(0, 4000),
+      userTerms: options.technicalTerms,
+      llm,
+      checkpoint: ckpt,
+    });
+    return { value: hints, status: "completed" };
   });
 
   onProgress?.(`[2/5] Chunking text at topic/paragraph boundaries...`);
-  let chunks = await ckpt.loadJson<TextChunk[]>("chunks.json");
-  if (!chunks) {
-    chunks = chunkPlainText(cleaned, {
+  const chunks = await runTimedStep("chunk", stepTimings, onStepTiming, async () => {
+    const existing = await ckpt.loadJson<TextChunk[]>("chunks.json");
+    if (existing) return { value: existing, status: "skipped" };
+    const built = chunkPlainText(cleaned, {
       minWords: options.minChunkWords ?? 1500,
       targetWords: options.targetChunkWords ?? 2200,
       maxWords: options.maxChunkWords ?? 3000,
     });
-    await ckpt.saveJson("chunks.json", chunks);
-  }
+    await ckpt.saveJson("chunks.json", built);
+    return { value: built, status: "completed" };
+  });
   onProgress?.(`Created ${chunks.length} semantic chunk(s).`);
 
   return runLlmStages({
@@ -458,8 +800,12 @@ export async function runTextPipeline(
     transcript: null,
     llm,
     onProgress,
+    onStepTiming,
+    stepTimings,
     stepOffset: 2,
     totalSteps: 5,
+    existingNotes: params?.existingNotes,
+    existingQuiz: params?.existingQuiz,
   });
 }
 
@@ -469,13 +815,18 @@ export async function runUrlPipeline(
     settings?: WorkerSettings;
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
+    onStepTiming?: (timing: StepTiming) => Promise<void> | void;
     checkpoint?: CheckpointAdapter;
     videoExtractor?: VideoExtractor;
     existingSegments?: TranscriptSegment[];
+    existingNotes?: NotesBundle | null;
+    existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
     quotaTracker?: GroqQuotaTracker;
     onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
     onQuotaResume?: () => Promise<void> | void;
     onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
   }
 ): Promise<PipelineOutput> {
   const settings = params?.settings ?? loadSettings();
@@ -483,6 +834,29 @@ export async function runUrlPipeline(
   const runId = options.runId ?? crypto.randomBytes(6).toString("hex");
   const runDir = path.join(settings.workDir, runId);
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
+
+  // If resuming an audio job after transcript is already saved, bypass URL re-download
+  if (options.resumeFromStep) {
+    const cachedTranscript = await ckpt.loadJson<TranscriptResult>("transcript.json");
+    if (cachedTranscript || (params?.existingSegments?.length ?? 0) > 0) {
+      return runAudioPipeline("", {
+        settings,
+        options: { ...options, runId },
+        onProgress: params?.onProgress,
+        onStepTiming: params?.onStepTiming,
+        checkpoint: ckpt,
+        existingSegments: params?.existingSegments,
+        existingNotes: params?.existingNotes,
+        existingQuiz: params?.existingQuiz,
+        quotaTracker: params?.quotaTracker,
+        onQuotaPause: params?.onQuotaPause,
+        onQuotaResume: params?.onQuotaResume,
+        onPieceSaved: params?.onPieceSaved,
+        llm: params?.llm,
+        healthMap: params?.healthMap,
+      });
+    }
+  }
 
   params?.onProgress?.(`Resolving URL input safely: ${url}`);
   const resolved = await resolveUrlInput(url, ckpt.runDir, {
@@ -498,12 +872,17 @@ export async function runUrlPipeline(
       settings,
       options: { ...options, runId },
       onProgress: params?.onProgress,
+      onStepTiming: params?.onStepTiming,
       checkpoint: ckpt,
       existingSegments: params?.existingSegments,
+      existingNotes: params?.existingNotes,
+      existingQuiz: params?.existingQuiz,
       quotaTracker: params?.quotaTracker,
       onQuotaPause: params?.onQuotaPause,
       onQuotaResume: params?.onQuotaResume,
       onPieceSaved: params?.onPieceSaved,
+      llm: params?.llm,
+      healthMap: params?.healthMap,
     });
   }
 
@@ -512,7 +891,12 @@ export async function runUrlPipeline(
     settings,
     options: { ...options, runId },
     onProgress: params?.onProgress,
+    onStepTiming: params?.onStepTiming,
     checkpoint: ckpt,
+    existingNotes: params?.existingNotes,
+    existingQuiz: params?.existingQuiz,
+    llm: params?.llm,
+    healthMap: params?.healthMap,
   });
 }
 
@@ -522,7 +906,12 @@ export async function runDocumentPipeline(
     settings?: WorkerSettings;
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
+    onStepTiming?: (timing: StepTiming) => Promise<void> | void;
     checkpoint?: CheckpointAdapter;
+    existingNotes?: NotesBundle | null;
+    existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
   }
 ): Promise<PipelineOutput> {
   params?.onProgress?.(`Extracting text from document: ${path.basename(docPath)}`);
@@ -532,6 +921,11 @@ export async function runDocumentPipeline(
     settings: params?.settings,
     options: params?.options,
     onProgress: params?.onProgress,
+    onStepTiming: params?.onStepTiming,
     checkpoint: params?.checkpoint,
+    existingNotes: params?.existingNotes,
+    existingQuiz: params?.existingQuiz,
+    llm: params?.llm,
+    healthMap: params?.healthMap,
   });
 }

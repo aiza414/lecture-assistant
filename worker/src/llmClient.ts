@@ -1,9 +1,17 @@
+import Groq from "groq-sdk";
 import OpenAI from "openai";
 import { jsonrepair } from "jsonrepair";
 import { z } from "zod";
 import { stripJsonFences } from "@lecture-assistant/shared";
+import { isRateLimitError, parseRetryAfterMs } from "./quota.js";
 
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const DEFAULT_GROQ_LLM_MODEL = "llama-3.3-70b-versatile";
+export const DEFAULT_LLM_MAX_TOKENS = 4000;
+export const MAX_LLM_RETRIES = 3;
+export const RETRY_BACKOFF_MS = [1000, 3000, 8000] as const;
+export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 3;
+export const CIRCUIT_BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
 
 export class LLMClientError extends Error {
   constructor(message: string) {
@@ -19,53 +27,174 @@ export interface ChatMessage {
 
 export interface LLMCallEvent {
   model: string;
+  provider?: "openrouter" | "groq";
   fallbackUsed: boolean;
   attempts: number;
   message?: string;
+}
+
+export type LLMProvider = "openrouter" | "groq";
+
+export interface ModelCandidate {
+  provider: LLMProvider;
+  model: string;
+  key: string;
+}
+
+export interface ModelHealthRecord {
+  key: string;
+  provider: LLMProvider;
+  model: string;
+  consecutiveFailures: number;
+  unhealthyUntilMs: number | null;
+  totalSuccesses: number;
+  totalFailures: number;
+  lastError?: string;
+}
+
+export interface ModelHealthSummaryItem {
+  key: string;
+  provider: LLMProvider;
+  model: string;
+  healthy: boolean;
+  consecutiveFailures: number;
+  unhealthyUntil: string | null;
+  totalSuccesses: number;
+  totalFailures: number;
+  lastError?: string;
 }
 
 export interface OpenRouterClientOptions {
   apiKey: string;
   primaryModel: string;
   fallbackModel?: string;
+  groqApiKey?: string;
+  groqModel?: string;
   minIntervalMs?: number;
   maxRetries?: number;
   timeoutMs?: number;
   onNotice?: (msg: string) => void;
+  openrouterClient?: OpenAI;
+  groqClient?: Groq;
+  sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
+  healthMap?: Map<string, ModelHealthRecord>;
 }
 
-function sleep(ms: number): Promise<void> {
+function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseGroqRetryWaitMs(err: unknown, nowMs: number): number {
+  const headerWait = parseRetryAfterMs(err, nowMs);
+  if (headerWait !== null) return headerWait;
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/try again in\s+([\d.]+)\s*(ms|s)/i);
+  if (match) {
+    const val = Number(match[1]);
+    if (Number.isFinite(val) && val >= 0) {
+      return match[2].toLowerCase() === "ms"
+        ? Math.max(1000, Math.ceil(val))
+        : Math.max(1000, Math.ceil(val * 1000));
+    }
+  }
+  return 15_000;
+}
+
 export class OpenRouterClient {
-  private readonly client: OpenAI;
+  private readonly openrouterClient: OpenAI | null;
+  private readonly groqClient: Groq | null;
   private readonly primaryModel: string;
   private readonly fallbackModel: string;
+  private readonly groqModel: string;
+  private readonly candidates: ModelCandidate[] = [];
   private readonly minIntervalMs: number;
   private readonly maxRetries: number;
   private readonly onNotice?: (msg: string) => void;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly nowFn: () => number;
+  private readonly healthMap: Map<string, ModelHealthRecord>;
+  private selectedPrimaryKey: string | null = null;
   private lastRequestAt = 0;
   private paceQueue: Promise<void> = Promise.resolve();
   public readonly events: LLMCallEvent[] = [];
 
   constructor(opts: OpenRouterClientOptions) {
-    if (!opts.apiKey) {
-      throw new LLMClientError("OPENROUTER_API_KEY is missing in environment.");
-    }
-    if (!opts.primaryModel) {
+    this.primaryModel = (opts.primaryModel ?? "").trim();
+    this.fallbackModel = opts.fallbackModel?.trim() || "";
+    this.groqModel = opts.groqModel?.trim() || DEFAULT_GROQ_LLM_MODEL;
+    const groqApiKey = opts.groqApiKey?.trim() || "";
+
+    const hasOpenRouter = Boolean(opts.apiKey?.trim() || opts.openrouterClient) && Boolean(this.primaryModel);
+    const hasGroq = Boolean(groqApiKey || opts.groqClient) && Boolean(this.groqModel);
+
+    if (!hasOpenRouter && !hasGroq) {
+      if (!opts.apiKey?.trim()) {
+        throw new LLMClientError("OPENROUTER_API_KEY is missing in environment.");
+      }
       throw new LLMClientError("OPENROUTER_MODEL is missing in environment.");
     }
-    this.primaryModel = opts.primaryModel;
-    this.fallbackModel = opts.fallbackModel?.trim() || "";
+
     this.minIntervalMs = opts.minIntervalMs ?? 2500;
-    this.maxRetries = opts.maxRetries ?? 3;
+    this.maxRetries = Math.min(MAX_LLM_RETRIES, Math.max(1, opts.maxRetries ?? MAX_LLM_RETRIES));
     this.onNotice = opts.onNotice;
-    this.client = new OpenAI({
-      baseURL: OPENROUTER_BASE_URL,
-      apiKey: opts.apiKey,
-      timeout: opts.timeoutMs ?? 120_000,
-    });
+    this.sleepFn = opts.sleepFn ?? defaultSleep;
+    this.nowFn = opts.nowFn ?? (() => Date.now());
+    this.healthMap = opts.healthMap ?? new Map<string, ModelHealthRecord>();
+
+    this.openrouterClient = hasOpenRouter
+      ? opts.openrouterClient ??
+        new OpenAI({
+          baseURL: OPENROUTER_BASE_URL,
+          apiKey: opts.apiKey,
+          timeout: opts.timeoutMs ?? 120_000,
+        })
+      : null;
+
+    this.groqClient = hasGroq
+      ? opts.groqClient ??
+        new Groq({
+          apiKey: groqApiKey,
+          timeout: opts.timeoutMs ?? 120_000,
+        })
+      : null;
+
+    // Order: OPENROUTER_MODEL, then Groq (default fallback), then OPENROUTER_FALLBACK_MODEL
+    if (this.openrouterClient && this.primaryModel) {
+      this.candidates.push({
+        provider: "openrouter",
+        model: this.primaryModel,
+        key: `openrouter:${this.primaryModel}`,
+      });
+    }
+    if (this.groqClient && this.groqModel) {
+      this.candidates.push({
+        provider: "groq",
+        model: this.groqModel,
+        key: `groq:${this.groqModel}`,
+      });
+    }
+    if (this.openrouterClient && this.fallbackModel && this.fallbackModel !== this.primaryModel) {
+      this.candidates.push({
+        provider: "openrouter",
+        model: this.fallbackModel,
+        key: `openrouter:${this.fallbackModel}`,
+      });
+    }
+
+    for (const cand of this.candidates) {
+      if (!this.healthMap.has(cand.key)) {
+        this.healthMap.set(cand.key, {
+          key: cand.key,
+          provider: cand.provider,
+          model: cand.model,
+          consecutiveFailures: 0,
+          unhealthyUntilMs: null,
+          totalSuccesses: 0,
+          totalFailures: 0,
+        });
+      }
+    }
   }
 
   private notify(msg: string): void {
@@ -73,48 +202,227 @@ export class OpenRouterClient {
   }
 
   private async pace(): Promise<void> {
+    if (this.minIntervalMs <= 0) return;
     const run = this.paceQueue.then(async () => {
-      const now = Date.now();
+      const now = this.nowFn();
       const elapsed = now - this.lastRequestAt;
       if (elapsed < this.minIntervalMs) {
-        await sleep(this.minIntervalMs - elapsed);
+        await this.sleepFn(this.minIntervalMs - elapsed);
       }
-      this.lastRequestAt = Date.now();
+      this.lastRequestAt = this.nowFn();
     });
     this.paceQueue = run.catch(() => {});
     await run;
   }
 
-  private async callModelWithRetries(
-    model: string,
+  private getOrCreateHealthRecord(candidate: ModelCandidate): ModelHealthRecord {
+    let rec = this.healthMap.get(candidate.key);
+    if (!rec) {
+      rec = {
+        key: candidate.key,
+        provider: candidate.provider,
+        model: candidate.model,
+        consecutiveFailures: 0,
+        unhealthyUntilMs: null,
+        totalSuccesses: 0,
+        totalFailures: 0,
+      };
+      this.healthMap.set(candidate.key, rec);
+    }
+    return rec;
+  }
+
+  public isModelHealthy(candidate: ModelCandidate): boolean {
+    const rec = this.getOrCreateHealthRecord(candidate);
+    if (rec.unhealthyUntilMs === null) return true;
+    const now = this.nowFn();
+    if (now >= rec.unhealthyUntilMs) {
+      rec.consecutiveFailures = 0;
+      rec.unhealthyUntilMs = null;
+      return true;
+    }
+    return false;
+  }
+
+  private recordSuccess(candidate: ModelCandidate): void {
+    const rec = this.getOrCreateHealthRecord(candidate);
+    rec.consecutiveFailures = 0;
+    rec.unhealthyUntilMs = null;
+    rec.totalSuccesses += 1;
+  }
+
+  private recordFailure(candidate: ModelCandidate, errMsg: string): void {
+    const rec = this.getOrCreateHealthRecord(candidate);
+    rec.consecutiveFailures += 1;
+    rec.totalFailures += 1;
+    rec.lastError = errMsg;
+    if (
+      rec.consecutiveFailures >= CIRCUIT_BREAKER_FAILURE_THRESHOLD &&
+      rec.unhealthyUntilMs === null
+    ) {
+      rec.unhealthyUntilMs = this.nowFn() + CIRCUIT_BREAKER_COOLDOWN_MS;
+      this.notify(
+        `Circuit breaker opened for ${candidate.key} after ${rec.consecutiveFailures} consecutive failures; marking unhealthy for 10 minutes.`
+      );
+    }
+  }
+
+  public getHealthSummary(): ModelHealthSummaryItem[] {
+    return this.candidates.map((cand) => {
+      const healthy = this.isModelHealthy(cand);
+      const rec = this.getOrCreateHealthRecord(cand);
+      return {
+        key: rec.key,
+        provider: rec.provider,
+        model: rec.model,
+        healthy,
+        consecutiveFailures: rec.consecutiveFailures,
+        unhealthyUntil:
+          rec.unhealthyUntilMs !== null ? new Date(rec.unhealthyUntilMs).toISOString() : null,
+        totalSuccesses: rec.totalSuccesses,
+        totalFailures: rec.totalFailures,
+        ...(rec.lastError ? { lastError: rec.lastError } : {}),
+      };
+    });
+  }
+
+  public getSelectedPrimaryKey(): string | null {
+    return this.selectedPrimaryKey;
+  }
+
+  private async invokeProviderOnce(
+    candidate: ModelCandidate,
     messages: ChatMessage[],
     temperature: number,
-    maxTokens?: number
+    maxTokens: number
+  ): Promise<{
+    content: string;
+    finishReason: string | null;
+    reasoningLength: number;
+  }> {
+    await this.pace();
+
+    let resp: {
+      choices?: Array<{
+        finish_reason?: string | null;
+        message?: {
+          content?: string | null;
+          reasoning?: unknown;
+          reasoning_content?: unknown;
+        };
+      }>;
+    };
+
+    if (candidate.provider === "groq") {
+      if (!this.groqClient) {
+        throw new LLMClientError("Groq client is not configured.");
+      }
+      resp = (await this.groqClient.chat.completions.create({
+        model: candidate.model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+      })) as typeof resp;
+    } else {
+      if (!this.openrouterClient) {
+        throw new LLMClientError("OpenRouter client is not configured.");
+      }
+      resp = (await this.openrouterClient.chat.completions.create(
+        {
+          model: candidate.model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+        },
+        {
+          headers: {
+            "X-Title": "Lecture Assistant",
+          },
+        }
+      )) as typeof resp;
+    }
+
+    const choice = resp.choices?.[0];
+    const message = choice?.message;
+    const finishReason = choice?.finish_reason ?? null;
+    const content = typeof message?.content === "string" ? message.content.trim() : "";
+    const rawReasoning = message?.reasoning ?? message?.reasoning_content;
+    const reasoningLength =
+      typeof rawReasoning === "string" ? rawReasoning.trim().length : 0;
+
+    return { content, finishReason, reasoningLength };
+  }
+
+  private async callCandidateOnceWithLengthRetry(
+    candidate: ModelCandidate,
+    messages: ChatMessage[],
+    temperature: number,
+    maxTokens: number
+  ): Promise<string> {
+    const first = await this.invokeProviderOnce(candidate, messages, temperature, maxTokens);
+    if (first.content) {
+      return first.content;
+    }
+
+    // Never use reasoning text as the answer. If finish_reason === "length", retry ONCE with doubled max_tokens.
+    if (first.finishReason === "length") {
+      const doubledTokens = maxTokens * 2;
+      this.notify(
+        `Model '${candidate.model}' returned empty content with finish_reason='length' (reasoning=${first.reasoningLength} chars); retrying once with max_tokens=${doubledTokens}.`
+      );
+      const second = await this.invokeProviderOnce(candidate, messages, temperature, doubledTokens);
+      if (second.content) {
+        return second.content;
+      }
+      throw new LLMClientError(
+        `Model '${candidate.model}' returned empty content after max_tokens=${doubledTokens} retry (finish_reason=${String(
+          second.finishReason
+        )}, reasoning_chars=${second.reasoningLength}).`
+      );
+    }
+
+    throw new LLMClientError(
+      `Model '${candidate.model}' returned an empty response (finish_reason=${String(
+        first.finishReason
+      )}, reasoning_chars=${first.reasoningLength}).`
+    );
+  }
+
+  private async callModelWithRetries(
+    candidate: ModelCandidate,
+    messages: ChatMessage[],
+    temperature: number,
+    maxTokens: number
   ): Promise<{ content: string; attempts: number }> {
     let lastError: unknown;
-    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
-      await this.pace();
+    let attempt = 0;
+
+    while (attempt < this.maxRetries) {
       try {
-        const resp = await this.client.chat.completions.create(
-          {
-            model,
-            messages,
-            temperature,
-            ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
-          },
-          {
-            headers: {
-              "X-Title": "Lecture Assistant",
-            },
-          }
+        const content = await this.callCandidateOnceWithLengthRetry(
+          candidate,
+          messages,
+          temperature,
+          maxTokens
         );
-        const content = (resp.choices[0]?.message?.content ?? "").trim();
-        if (!content) {
-          throw new LLMClientError(`Model '${model}' returned an empty response.`);
-        }
-        return { content, attempts: attempt };
+        this.recordSuccess(candidate);
+        return { content, attempts: attempt + 1 };
       } catch (err: unknown) {
+        // Respect Groq LLM rate limits (429 + retry-after: wait, never fail the job or trip breaker)
+        if (candidate.provider === "groq" && isRateLimitError(err)) {
+          const waitMs = parseGroqRetryWaitMs(err, this.nowFn());
+          this.notify(
+            `Groq LLM '${candidate.model}' hit 429 rate limit; waiting ${(waitMs / 1000).toFixed(1)}s before retrying.`
+          );
+          await this.sleepFn(waitMs);
+          continue;
+        }
+
+        attempt += 1;
         lastError = err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.recordFailure(candidate, errMsg);
+
         const status =
           typeof err === "object" && err !== null && "status" in err
             ? Number((err as { status?: unknown }).status)
@@ -122,17 +430,82 @@ export class OpenRouterClient {
         if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) {
           throw err;
         }
+
+        if (!this.isModelHealthy(candidate)) {
+          break;
+        }
+
         if (attempt < this.maxRetries) {
-          const delayMs = Math.min(30_000, Math.pow(2, attempt) * 1000 + Math.floor(Math.random() * 800));
-          const errName = err instanceof Error ? err.message : String(err);
+          const delayMs = RETRY_BACKOFF_MS[attempt - 1] ?? 8000;
           this.notify(
-            `OpenRouter model ${model} hit error (${errName}); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${this.maxRetries}).`
+            `${candidate.provider} model ${candidate.model} failed (${errMsg}); retrying in ${(
+              delayMs / 1000
+            ).toFixed(1)}s (attempt ${attempt}/${this.maxRetries}).`
           );
-          await sleep(delayMs);
+          await this.sleepFn(delayMs);
         }
       }
     }
+
     throw lastError instanceof Error ? lastError : new LLMClientError(String(lastError));
+  }
+
+  /**
+   * Probe each configured model once with a tiny prompt and pick the first healthy one as primary for this job.
+   */
+  public async checkHealthAndSelectPrimary(): Promise<ModelCandidate | null> {
+    if (this.candidates.length === 0) return null;
+
+    const probeMessages: ChatMessage[] = [{ role: "user", content: "Reply with OK." }];
+    let firstHealthy: ModelCandidate | null = null;
+
+    for (const cand of this.candidates) {
+      if (!this.isModelHealthy(cand)) {
+        continue;
+      }
+      try {
+        const content = await this.callCandidateOnceWithLengthRetry(
+          cand,
+          probeMessages,
+          0,
+          256
+        );
+        if (content) {
+          this.recordSuccess(cand);
+          if (!firstHealthy) {
+            firstHealthy = cand;
+          }
+        }
+      } catch (err) {
+        if (cand.provider === "groq" && isRateLimitError(err)) {
+          // Groq 429 means it's reachable; keep it eligible if OpenRouter failed
+          if (!firstHealthy) {
+            firstHealthy = cand;
+          }
+          continue;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.recordFailure(cand, msg);
+        this.notify(`Health check failed for ${cand.key}: ${msg}`);
+      }
+    }
+
+    if (firstHealthy) {
+      this.selectedPrimaryKey = firstHealthy.key;
+      this.notify(`Health check selected primary LLM: ${firstHealthy.key}`);
+    } else {
+      this.notify("Health check: no healthy LLM candidates responded.");
+    }
+
+    return firstHealthy;
+  }
+
+  private getOrderedHealthyCandidates(): ModelCandidate[] {
+    const healthy = this.candidates.filter((c) => this.isModelHealthy(c));
+    if (!this.selectedPrimaryKey) return healthy;
+    const primaryIdx = healthy.findIndex((c) => c.key === this.selectedPrimaryKey);
+    if (primaryIdx <= 0) return healthy;
+    return [healthy[primaryIdx], ...healthy.slice(0, primaryIdx), ...healthy.slice(primaryIdx + 1)];
   }
 
   async complete(
@@ -140,40 +513,46 @@ export class OpenRouterClient {
     opts?: { temperature?: number; maxTokens?: number }
   ): Promise<string> {
     const temperature = opts?.temperature ?? 0.2;
-    const maxTokens = opts?.maxTokens;
-    try {
-      const { content, attempts } = await this.callModelWithRetries(
-        this.primaryModel,
-        messages,
-        temperature,
-        maxTokens
+    const maxTokens = opts?.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
+
+    const ordered = this.getOrderedHealthyCandidates();
+    if (ordered.length === 0) {
+      throw new LLMClientError(
+        "All configured LLM models are currently unhealthy (circuit breaker open)."
       );
-      this.events.push({ model: this.primaryModel, fallbackUsed: false, attempts });
-      return content;
-    } catch (primaryErr) {
-      if (!this.fallbackModel || this.fallbackModel === this.primaryModel) {
-        const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-        throw new LLMClientError(`Primary OpenRouter model '${this.primaryModel}' failed: ${msg}`);
-      }
-      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-      const notice = `Primary OpenRouter model '${this.primaryModel}' failed (${primaryMsg}); falling back to '${this.fallbackModel}'.`;
-      this.notify(notice);
+    }
+
+    const errors: string[] = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const cand = ordered[i];
+      const fallbackUsed = i > 0 || cand.key !== this.candidates[0]?.key;
       try {
         const { content, attempts } = await this.callModelWithRetries(
-          this.fallbackModel,
+          cand,
           messages,
           temperature,
           maxTokens
         );
-        this.events.push({ model: this.fallbackModel, fallbackUsed: true, attempts, message: notice });
+        this.events.push({
+          model: cand.model,
+          provider: cand.provider,
+          fallbackUsed,
+          attempts,
+          ...(i > 0 ? { message: `Switched to fallback ${cand.key}` } : {}),
+        });
         return content;
-      } catch (fallbackErr) {
-        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-        throw new LLMClientError(
-          `Both primary (${this.primaryModel}) and fallback (${this.fallbackModel}) failed. Primary: ${primaryMsg}; Fallback: ${fbMsg}`
-        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${cand.key}: ${msg}`);
+        if (i + 1 < ordered.length) {
+          this.notify(
+            `Model '${cand.key}' failed (${msg}); switching to next model '${ordered[i + 1].key}'.`
+          );
+        }
       }
     }
+
+    throw new LLMClientError(`All LLM candidates failed. ${errors.join(" | ")}`);
   }
 
   async completeJson<T>(
@@ -190,9 +569,9 @@ export class OpenRouterClient {
     const schemaName = opts?.schemaName ?? "ExpectedSchema";
     const repairAttempts = opts?.repairAttempts ?? 1;
     const temperature = opts?.temperature ?? 0.1;
-    const maxTokens = opts?.maxTokens;
+    const maxTokens = opts?.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
 
-    const instruction = `\n\nYou MUST respond with ONLY a raw JSON object (no markdown fences, no commentary, double-escape backslashes inside strings like LaTeX \\\\frac)${
+    const instruction = `\n\nReturn ONLY JSON (a single raw JSON object, no markdown fences, no commentary, double-escape backslashes inside strings like LaTeX \\\\frac)${
       opts?.schemaHint ? ` matching:\n${opts.schemaHint}` : "."
     }`;
 
@@ -230,7 +609,7 @@ export class OpenRouterClient {
           {
             role: "system",
             content:
-              "You are a strict JSON repair tool. Return ONLY valid JSON matching the requested structure with no markdown fences, comments, or extra prose.",
+              "You are a strict JSON repair tool. Return ONLY JSON matching the requested structure with no markdown fences, comments, or extra prose.",
           },
           {
             role: "user",

@@ -27,6 +27,7 @@ const STATUS_BADGES: Record<string, { label: string; classes: string }> = {
   completed: { label: "Completed", classes: "bg-emerald-50 text-emerald-700 border-emerald-200" },
   running: { label: "Processing", classes: "bg-blue-50 text-blue-700 border-blue-200" },
   waiting_quota: { label: "Waiting Quota", classes: "bg-amber-50 text-amber-700 border-amber-200" },
+  partial: { label: "Partial", classes: "bg-amber-50 text-amber-700 border-amber-200" },
   queued: { label: "Queued", classes: "bg-amber-50 text-amber-700 border-amber-200" },
   failed: { label: "Failed", classes: "bg-red-50 text-red-700 border-red-200" },
 };
@@ -85,7 +86,8 @@ export default function LibraryPage() {
         (e) =>
           Boolean(e.latestJob) &&
           e.latestJob?.status !== "completed" &&
-          e.latestJob?.status !== "failed"
+          e.latestJob?.status !== "failed" &&
+          e.latestJob?.status !== "partial"
       ),
     [entries]
   );
@@ -117,11 +119,12 @@ export default function LibraryPage() {
     setBusyId(job.lecture_id);
     try {
       const supabase = getSupabaseClient();
+      const failedStep = job.checkpoint_state?.failed_step;
       const { error: err } = await supabase
         .from("jobs")
         .update({
           status: "queued",
-          current_step: "queued",
+          current_step: failedStep ? `retry:${failedStep}` : "queued",
           error_message: null,
           updated_at: new Date().toISOString(),
         })
@@ -270,11 +273,14 @@ export default function LibraryPage() {
                       {status !== "completed" &&
                         status !== "queued" &&
                         status !== "waiting_quota" &&
+                        status !== "partial" &&
                         status !== "failed" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       {(status === "queued" || status === "waiting_quota") && (
                         <Clock className="h-3.5 w-3.5" />
                       )}
-                      {status === "failed" && <AlertCircle className="h-3.5 w-3.5" />}
+                      {(status === "failed" || status === "partial") && (
+                        <AlertCircle className="h-3.5 w-3.5" />
+                      )}
                       <span>{badge.label}</span>
                     </span>
                   </div>
@@ -291,7 +297,7 @@ export default function LibraryPage() {
                     )}
                   </div>
 
-                  {latestJob && status !== "completed" && status !== "failed" && (
+                  {latestJob && status !== "completed" && status !== "failed" && status !== "partial" && (
                     <div className="space-y-1">
                       <div className="flex justify-between text-xs text-slate-600">
                         <span className="truncate">{latestJob.current_step}</span>
@@ -306,11 +312,18 @@ export default function LibraryPage() {
                     </div>
                   )}
 
-                  {latestJob?.status === "failed" && latestJob.error_message && (
-                    <p className="line-clamp-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
-                      {latestJob.error_message}
-                    </p>
-                  )}
+                  {(latestJob?.status === "failed" || latestJob?.status === "partial") &&
+                    latestJob.error_message && (
+                      <p
+                        className={`line-clamp-2 rounded-lg px-3 py-2 text-xs ${
+                          latestJob.status === "partial"
+                            ? "bg-amber-50 text-amber-800"
+                            : "bg-red-50 text-red-700"
+                        }`}
+                      >
+                        {latestJob.error_message}
+                      </p>
+                    )}
                 </div>
 
                 <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
@@ -323,7 +336,7 @@ export default function LibraryPage() {
                   </Link>
 
                   <div className="flex items-center gap-2">
-                    {latestJob?.status === "failed" && (
+                    {(latestJob?.status === "failed" || latestJob?.status === "partial") && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -331,7 +344,7 @@ export default function LibraryPage() {
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>Retry</span>
+                        <span>{latestJob.status === "partial" ? "Retry notes" : "Retry"}</span>
                       </button>
                     )}
                     <button
