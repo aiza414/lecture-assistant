@@ -9,6 +9,7 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
 - **`web/` (`@lecture-assistant/web`)**: Next.js 15 App Router + Tailwind CSS Web UI for submitting lectures (URL, file upload with optional 16 kHz mono WAV browser compression, pasted text, or local worker path), browsing the library, viewing notes/glossary/transcripts with KaTeX math rendering, taking gradable quizzes, and exporting Markdown.
 - **`supabase/schema.sql`**: PostgreSQL schema (`lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events`, `lecture_checkpoints`) with Row-Level Security (RLS) policies and private `lectures` storage bucket policies.
 - **`supabase/migrations/002_free_tier_and_quota.sql`**: Additive migration adding `media_path`/`media_deleted_at` retention columns, `waiting_quota` job status, and Urdu/English `language`/`script_preference` constraints.
+- **`supabase/migrations/003_partial_status.sql`**: Additive migration adding `partial` to `jobs.status`.
 
 ## Prerequisites
 
@@ -26,6 +27,7 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
 
 2. **Configure environment variables**:
    - Copy `.env.example` to `.env` and fill in `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_BUCKET` (`lectures`).
+   - Groq LLM defaults: `GROQ_LLM_MODEL=openai/gpt-oss-120b` (default fallback after `OPENROUTER_MODEL`), with secondary Groq model `openai/gpt-oss-20b` (used if `120b` hits 429 or fails).
    - Copy `web/.env.example` to `web/.env.local` and set:
      ```env
      NEXT_PUBLIC_SUPABASE_URL=your-supabase-url
