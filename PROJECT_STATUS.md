@@ -23,8 +23,12 @@
   - Merged segment classification + correction into one ~2000-word window call (skipping correction on high-confidence Whisper segments), defaulted verification OFF for lectures > 60 minutes (`VERIFY_LONG=true` to enable), and enforced `"Return ONLY JSON"` + zod/local/LLM repair.
   - Added `partial` job status (`shared/`, `supabase/migrations/003_partial_status.sql`), saved transcript + `failed_step` on LLM failure, added `"Retry notes"` in the Web UI, and logged per-step `duration_ms` timings to `job_events`.
 
+## Unfinished
+- **Job `e0d693f9-3d7b-47ee-bdce-4edd41ee8f28` (`lecture_id: b8c7f95d-e151-4a66-8cfd-6b497d141f57`)**: Checkpoints `term_hints.json` and `prepared_audio.json` are saved in Supabase, but a pre-existing stale worker process on the host claimed the re-queued job before the updated worker could process it, leaving status `failed` (old 1044-char prompt error).
+
 ## Next
-1. **User Action**: Run `supabase/migrations/003_partial_status.sql` in the Supabase SQL Editor (and `002_free_tier_and_quota.sql` / `schema.sql` if not already applied).
+1. Stop any pre-existing `worker.ts` Node process running on the host, then set job `e0d693f9-3d7b-47ee-bdce-4edd41ee8f28` back to `queued` and run `npm run worker` to resume from saved checkpoints.
+2. **User Action**: Run `supabase/migrations/003_partial_status.sql` in the Supabase SQL Editor (and `002_free_tier_and_quota.sql` / `schema.sql` if not already applied).
 
 ## Run Notes (Step Timing)
 - Every pipeline step (`llm_health_check`, `term_hints`, `prepare_audio`, `transcribe`, `classify_and_correct`, `chunk`, `notes`, `quiz`, `verify`) logs a `timing:<step>` event to `job_events` with `metadata: { step_name, duration_ms, step_status }` and a final `llm_health` summary event.
