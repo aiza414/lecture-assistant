@@ -96,6 +96,7 @@ function buildLlm(
     fallbackModel: settings.openrouterFallbackModel,
     groqApiKey: settings.groqApiKey,
     groqModel: settings.groqLlmModel,
+    groqFallbackModel: settings.groqFallbackModel,
     minIntervalMs: settings.llmMinIntervalMs,
     maxRetries: settings.llmMaxRetries,
     healthMap,

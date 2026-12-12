@@ -11,13 +11,22 @@ import {
 } from "@lecture-assistant/shared";
 import { FileCheckpointStore } from "../worker/src/checkpoint.js";
 import type { WorkerSettings } from "../worker/src/config.js";
-import { classifyAndCorrectTranscriptWindows } from "../worker/src/contextAdapt.js";
+import {
+  classifyAndCorrectTranscriptWindows,
+  extractLectureTermHints,
+} from "../worker/src/contextAdapt.js";
 import {
   CIRCUIT_BREAKER_COOLDOWN_MS,
   OpenRouterClient,
 } from "../worker/src/llmClient.js";
 import { runAudioPipeline } from "../worker/src/pipeline.js";
-import type { TranscriptResult } from "../worker/src/transcribe.js";
+import {
+  buildWhisperPrompt,
+  GROQ_FALLBACK_WHISPER_MODEL,
+  GROQ_PRIMARY_WHISPER_MODEL,
+  transcribePieces,
+  type TranscriptResult,
+} from "../worker/src/transcribe.js";
 import { processJob, type JobRow } from "../worker/src/worker.js";
 import { getJobStatusDisplay } from "../web/src/components/JobProgressPanel.js";
 
@@ -348,7 +357,8 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
       apiKey: "",
       primaryModel: "",
       groqApiKey: "groq-key",
-      groqModel: "llama-3.3-70b-versatile",
+      groqModel: "openai/gpt-oss-120b",
+      groqFallbackModel: "",
       minIntervalMs: 0,
       sleepFn: async (ms) => {
         groqSleeps.push(ms);
@@ -359,6 +369,75 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
     const res = await groqOnlyClient.complete([{ role: "user", content: "Hi" }]);
     expect(res).toBe("Groq after 429");
     expect(groqSleeps).toEqual([2000]);
+    expect((groqCreate.mock.calls[0][0] as { reasoning_effort?: string }).reasoning_effort).toBe(
+      "low"
+    );
+  });
+
+  it("uses secondary openai/gpt-oss-20b on 120b 429 and skips Groq on 404 model_not_found", async () => {
+    // 1. Secondary openai/gpt-oss-20b used when 120b hits 429
+    const groqCreate = vi
+      .fn()
+      .mockRejectedValueOnce({ status: 429, headers: { "retry-after": "5" }, message: "429" })
+      .mockResolvedValueOnce({
+        choices: [{ finish_reason: "stop", message: { content: "Answer from 20b" } }],
+      });
+
+    const client = new OpenRouterClient({
+      apiKey: "",
+      primaryModel: "",
+      groqApiKey: "groq-key",
+      minIntervalMs: 0,
+      sleepFn: async () => {},
+      groqClient: { chat: { completions: { create: groqCreate } } } as unknown as Groq,
+    });
+
+    const res = await client.complete([{ role: "user", content: "Hello" }]);
+    expect(res).toBe("Answer from 20b");
+    expect((groqCreate.mock.calls[0][0] as { model: string }).model).toBe("openai/gpt-oss-120b");
+    expect((groqCreate.mock.calls[1][0] as { model: string }).model).toBe("openai/gpt-oss-20b");
+
+    // 2. 404 model_not_found during health check logs exact message once, lists model IDs, and skips Groq
+    const notices: string[] = [];
+    const orCreate = vi.fn().mockResolvedValue({
+      choices: [{ finish_reason: "stop", message: { content: "OpenRouter OK" } }],
+    });
+    const groq404Create = vi.fn().mockRejectedValue({
+      status: 404,
+      code: "model_not_found",
+      message: "404 model_not_found: openai/gpt-oss-120b does not exist",
+    });
+    const groqModelsList = vi.fn().mockResolvedValue({
+      data: [{ id: "llama-3.3-70b-versatile" }, { id: "whisper-large-v3" }],
+    });
+
+    const client404 = new OpenRouterClient({
+      apiKey: "or-key",
+      primaryModel: "openrouter/model",
+      groqApiKey: "groq-key",
+      minIntervalMs: 0,
+      sleepFn: async () => {},
+      onNotice: (m) => notices.push(m),
+      openrouterClient: { chat: { completions: { create: orCreate } } } as unknown as OpenAI,
+      groqClient: {
+        chat: { completions: { create: groq404Create } },
+        models: { list: groqModelsList },
+      } as unknown as Groq,
+    });
+
+    const picked = await client404.checkHealthAndSelectPrimary();
+    expect(picked?.key).toBe("openrouter:openrouter/model");
+    expect(groqModelsList).toHaveBeenCalledTimes(1);
+    expect(groq404Create).toHaveBeenCalledTimes(1);
+    expect(notices.some((n) => n.includes("404 model_not_found"))).toBe(true);
+    expect(notices.some((n) => n.includes("llama-3.3-70b-versatile, whisper-large-v3"))).toBe(true);
+    expect(notices.join("\n")).not.toContain("groq-key");
+    expect(
+      client404
+        .getHealthSummary()
+        .filter((m) => m.provider === "groq")
+        .every((m) => !m.healthy)
+    ).toBe(true);
   });
 
   it("health check picks first healthy model at job start", async () => {
@@ -792,5 +871,94 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
       updated_at: new Date().toISOString(),
     });
     expect(unknownUi.kind).toBe("processing");
+  });
+
+  it("Whisper prompt is always <= 800 chars with whole terms, Pass 1 caps at 80, and invalid_prompt retries shorter without turbo fallback", async () => {
+    const terms195 = Array.from({ length: 195 }, (_, i) => `ThermodynamicTermNumber${i + 1}`);
+    const prompt = buildWhisperPrompt(terms195, "mixed", "mixed");
+    expect(prompt).toBeDefined();
+    expect(prompt!.length).toBeLessThanOrEqual(800);
+    // Whole terms only: every term after "Key technical terms: " must be an exact member of terms195
+    const termsPart = prompt!.split("Key technical terms: ")[1].replace(/\.$/, "");
+    const includedTerms = termsPart.split(", ");
+    expect(includedTerms.length).toBeLessThanOrEqual(60);
+    for (const t of includedTerms) {
+      expect(terms195).toContain(t);
+    }
+
+    // Pass 1 caps extracted terms at 80
+    const pass1Llm = {
+      completeJson: vi.fn().mockResolvedValue({
+        technical_terms: Array.from({ length: 100 }, (_, i) => `Tech${i}`),
+        names: Array.from({ length: 20 }, (_, i) => `Name${i}`),
+        abbreviations: [],
+        formulas: [],
+      }),
+    } as unknown as OpenRouterClient;
+    const pass1Hints = await extractLectureTermHints({
+      title: "Thermo",
+      subject: "Physics",
+      llm: pass1Llm,
+    });
+    expect(pass1Hints.length).toBeLessThanOrEqual(80);
+
+    // invalid_prompt triggers 400-char retry then no-prompt retry on primary, NEVER turbo fallback
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "la-invalid-prompt-"));
+    try {
+      const dummyWav = path.join(tmpDir, "piece0.wav");
+      fs.writeFileSync(dummyWav, "RIFF");
+      const notices: string[] = [];
+      const seenPrompts: Array<string | undefined> = [];
+      const seenModels: string[] = [];
+
+      const transcribeCreate = vi
+        .fn()
+        .mockImplementation(
+          async (req: {
+            file?: { on?: (ev: string, fn: () => void) => void; destroy?: () => void };
+            model: string;
+            prompt?: string;
+          }) => {
+            req.file?.on?.("error", () => {});
+            req.file?.destroy?.();
+            seenModels.push(req.model);
+            seenPrompts.push(req.prompt);
+          if (req.prompt && req.prompt.length > 0) {
+            throw { status: 400, code: "invalid_prompt", message: "400 invalid_prompt" };
+          }
+          return {
+            text: "Valid transcription after prompt stripped.",
+            segments: [{ start: 0, end: 3, text: "Valid transcription after prompt stripped." }],
+          };
+        });
+
+      const fakeGroq = {
+        audio: { transcriptions: { create: transcribeCreate } },
+      } as unknown as Groq;
+
+      const result = await transcribePieces(
+        [{ index: 0, path: dummyWav, startSec: 0, endSec: 5 }],
+        [],
+        makeSettings(tmpDir),
+        {
+          customVocabulary: terms195,
+          groqClient: fakeGroq,
+          onNotice: (m) => notices.push(m),
+          sleepFn: async () => {},
+        }
+      );
+
+      expect(result.segments).toHaveLength(1);
+      expect(result.fallbackUsed).toBe(false);
+      expect(seenModels.every((m) => m === GROQ_PRIMARY_WHISPER_MODEL)).toBe(true);
+      expect(seenModels).not.toContain(GROQ_FALLBACK_WHISPER_MODEL);
+      expect(seenPrompts).toHaveLength(3);
+      expect(seenPrompts[0]!.length).toBeLessThanOrEqual(800);
+      expect(seenPrompts[1]!.length).toBeLessThanOrEqual(400);
+      expect(seenPrompts[2]).toBeUndefined();
+      expect(notices.some((n) => n.includes("invalid_prompt"))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

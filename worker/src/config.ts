@@ -24,6 +24,7 @@ export interface WorkerSettings {
   openrouterFallbackModel: string;
   groqApiKey: string;
   groqLlmModel?: string;
+  groqFallbackModel?: string;
   verifyLong?: boolean;
   supabaseUrl: string;
   supabaseServiceRoleKey: string;
@@ -54,8 +55,8 @@ export function loadSettings(envPath?: string): WorkerSettings {
     openrouterFallbackModel: (process.env.OPENROUTER_FALLBACK_MODEL ?? "").trim(),
     groqApiKey: (process.env.GROQ_API_KEY ?? "").trim(),
     groqLlmModel:
-      (process.env.GROQ_LLM_MODEL ?? "llama-3.3-70b-versatile").trim() ||
-      "llama-3.3-70b-versatile",
+      (process.env.GROQ_LLM_MODEL ?? "openai/gpt-oss-120b").trim() || "openai/gpt-oss-120b",
+    groqFallbackModel: "openai/gpt-oss-20b",
     verifyLong: (process.env.VERIFY_LONG ?? "").trim().toLowerCase() === "true",
     supabaseUrl: (process.env.SUPABASE_URL ?? "").trim(),
     supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim(),

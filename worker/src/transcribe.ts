@@ -21,6 +21,8 @@ import {
 
 export const GROQ_PRIMARY_WHISPER_MODEL = "whisper-large-v3";
 export const GROQ_FALLBACK_WHISPER_MODEL = "whisper-large-v3-turbo";
+export const MAX_WHISPER_PROMPT_CHARS = 800;
+export const MAX_WHISPER_PROMPT_TERMS = 60;
 
 export class TranscriptionError extends Error {
   constructor(message: string) {
@@ -90,30 +92,94 @@ export function buildWhisperPrompt(
 ): string | undefined {
   const normLang = normalizeLanguageHint(language);
   const normScript = normalizeScriptPreference(scriptPreference);
-  const parts: string[] = [];
+  let prefix: string;
 
   if (normLang === "en" && normScript === "english") {
-    parts.push("Transcribe academic English lecture clearly, preserving technical terms.");
+    prefix = "Transcribe academic English lecture clearly, preserving technical terms.";
   } else if (normScript === "english") {
-    parts.push(
-      "Transcribe the whole lecture in English letters (Urdu parts in Roman Urdu or translated, keeping technical terms as spoken)."
-    );
+    prefix =
+      "Transcribe the whole lecture in English letters (Urdu parts in Roman Urdu or translated, keeping technical terms as spoken).";
   } else if (normScript === "urdu") {
-    parts.push(
-      "Transcribe Urdu in Urdu script and keep English technical terms in English letters."
-    );
+    prefix =
+      "Transcribe Urdu in Urdu script and keep English technical terms in English letters.";
   } else {
-    parts.push(
-      "Transcribe Urdu words in Urdu script and English words and technical terms in English letters, as spoken."
-    );
+    prefix =
+      "Transcribe Urdu words in Urdu script and English words and technical terms in English letters, as spoken.";
   }
 
-  const vocab = customVocabulary.map((t) => t.trim()).filter(Boolean);
-  if (vocab.length > 0) {
-    parts.push(`Key technical terms: ${vocab.slice(0, 50).join(", ")}.`);
+  prefix = prefix.trim().slice(0, MAX_WHISPER_PROMPT_CHARS);
+  const vocab = customVocabulary
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, MAX_WHISPER_PROMPT_TERMS);
+
+  if (vocab.length === 0) {
+    return prefix || undefined;
   }
-  const prompt = parts.join(" ").trim();
-  return prompt || undefined;
+
+  const labelPrefix = `${prefix} Key technical terms: `;
+  const selectedTerms: string[] = [];
+  for (const term of vocab) {
+    const candidateTerms = [...selectedTerms, term].join(", ");
+    const candidate = `${labelPrefix}${candidateTerms}.`;
+    if (candidate.length > MAX_WHISPER_PROMPT_CHARS) {
+      break;
+    }
+    selectedTerms.push(term);
+  }
+
+  if (selectedTerms.length === 0) {
+    return prefix || undefined;
+  }
+  return `${labelPrefix}${selectedTerms.join(", ")}.`;
+}
+
+export function isInvalidPromptError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return /\binvalid_prompt\b/i.test(String(err));
+  }
+  const obj = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; message?: unknown };
+  };
+  const code = String(obj.code ?? obj.error?.code ?? "").toLowerCase();
+  if (code === "invalid_prompt") return true;
+  const msg = String(obj.message ?? obj.error?.message ?? err);
+  if (/\binvalid_prompt\b/i.test(msg)) return true;
+  const status = Number(obj.status ?? obj.statusCode);
+  return status === 400 && /\bprompt\b/i.test(msg);
+}
+
+export function truncatePromptWholeTerms(prompt: string, maxChars: number): string {
+  if (prompt.length <= maxChars) return prompt;
+  const marker = " Key technical terms: ";
+  const markerIdx = prompt.indexOf(marker);
+  if (markerIdx !== -1) {
+    const prefix = prompt.slice(0, markerIdx).trim();
+    const termsPart = prompt
+      .slice(markerIdx + marker.length)
+      .replace(/\.$/, "")
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const labelPrefix = `${prefix}${marker}`;
+    const kept: string[] = [];
+    for (const term of termsPart) {
+      const candidate = `${labelPrefix}${[...kept, term].join(", ")}.`;
+      if (candidate.length > maxChars) break;
+      kept.push(term);
+    }
+    if (kept.length > 0) {
+      return `${labelPrefix}${kept.join(", ")}.`;
+    }
+    if (prefix.length <= maxChars) return prefix;
+  }
+  const sliced = prompt.slice(0, maxChars);
+  const lastSpace = sliced.lastIndexOf(" ");
+  return (lastSpace > 20 ? sliced.slice(0, lastSpace) : sliced).trim();
 }
 
 export function inspectScript(text: string): {
@@ -342,6 +408,7 @@ export async function transcribePieces(
   const language = normalizeLanguageHint(options?.language);
   const scriptPref = normalizeScriptPreference(options?.scriptPreference);
   const prompt = buildWhisperPrompt(options?.customVocabulary ?? [], language, scriptPref);
+  let activePrompt: string | undefined = prompt;
   const languageHint = resolveWhisperLanguageHint(language);
 
   const warnings: string[] = [];
@@ -423,12 +490,33 @@ export async function transcribePieces(
         }
         try {
           rawSegments = await callGroqWithModel(groq, piece.path, GROQ_PRIMARY_WHISPER_MODEL, {
-            prompt,
+            prompt: activePrompt,
             languageHint,
           });
           modelUsed = GROQ_PRIMARY_WHISPER_MODEL;
           quotaTracker.recordUsage(pieceDurSec, nowFn());
         } catch (err) {
+          if (isInvalidPromptError(err)) {
+            if (activePrompt && activePrompt.length > 400) {
+              activePrompt = truncatePromptWholeTerms(activePrompt, 400);
+              notify(
+                `Groq Whisper rejected prompt (invalid_prompt) on piece ${piece.index}; retrying once with prompt <= 400 chars.`
+              );
+              continue;
+            }
+            if (activePrompt) {
+              activePrompt = undefined;
+              notify(
+                `Groq Whisper rejected prompt (invalid_prompt) on piece ${piece.index}; retrying with no prompt.`
+              );
+              continue;
+            }
+            throw new TranscriptionError(
+              `Groq ${GROQ_PRIMARY_WHISPER_MODEL} rejected request with invalid_prompt on piece ${piece.index}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          }
           if (isRateLimitError(err)) {
             const waitMs =
               parseRetryAfterMs(err, nowFn()) ?? quotaTracker.getWindowResetWaitMs(nowFn());
@@ -459,12 +547,28 @@ export async function transcribePieces(
           }
           try {
             rawSegments = await callGroqWithModel(groq, piece.path, GROQ_FALLBACK_WHISPER_MODEL, {
-              prompt,
+              prompt: activePrompt,
               languageHint,
             });
             modelUsed = GROQ_FALLBACK_WHISPER_MODEL;
             quotaTracker.recordUsage(pieceDurSec, nowFn());
           } catch (fbErr) {
+            if (isInvalidPromptError(fbErr)) {
+              if (activePrompt && activePrompt.length > 400) {
+                activePrompt = truncatePromptWholeTerms(activePrompt, 400);
+                notify(
+                  `Groq Whisper turbo rejected prompt (invalid_prompt) on piece ${piece.index}; retrying with prompt <= 400 chars.`
+                );
+                continue;
+              }
+              if (activePrompt) {
+                activePrompt = undefined;
+                notify(
+                  `Groq Whisper turbo rejected prompt (invalid_prompt) on piece ${piece.index}; retrying with no prompt.`
+                );
+                continue;
+              }
+            }
             if (isRateLimitError(fbErr)) {
               const waitMs =
                 parseRetryAfterMs(fbErr, nowFn()) ?? quotaTracker.getWindowResetWaitMs(nowFn());

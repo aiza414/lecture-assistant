@@ -12,13 +12,13 @@ import type { ClassifiedSegmentsResult } from "./classify.js";
 import type { OpenRouterClient } from "./llmClient.js";
 
 const PASS1_SYSTEM_PROMPT = [
-  "You are building a domain vocabulary hint list for an academic lecture before transcription & note-taking.",
-  "Given the lecture title, subject, user-supplied terms, and any reference text or slides, extract:",
-  "- technical_terms: domain concepts, processes, entities",
-  "- names: scientists, authors, historical figures, libraries",
-  "- abbreviations: acronyms and symbols",
+  "You are building a concise domain vocabulary hint list for an academic lecture before transcription & note-taking.",
+  "Extract ONLY the most important, high-signal terms (at most 80 items total across all four arrays; skip generic words):",
+  "- technical_terms: key domain concepts, processes, entities",
+  "- names: key scientists, authors, historical figures, libraries",
+  "- abbreviations: core acronyms and symbols",
   "- formulas: key named equations or notation",
-  "Return ONLY valid JSON matching `{ \"technical_terms\": string[], \"names\": string[], \"abbreviations\": string[], \"formulas\": string[] }`.",
+  "Return ONLY JSON matching `{ \"technical_terms\": string[], \"names\": string[], \"abbreviations\": string[], \"formulas\": string[] }`.",
 ].join("\n");
 
 const PASS3_SYSTEM_PROMPT = [
@@ -102,12 +102,15 @@ export async function extractLectureTermHints(params: {
       }
     );
 
-    const merged = mergeUniqueTerms(
-      userTerms,
+    const extractedUnique = mergeUniqueTerms(
       extracted.technical_terms,
       extracted.names,
       extracted.abbreviations,
       extracted.formulas
+    );
+    const merged = mergeUniqueTerms(userTerms, extractedUnique).slice(
+      0,
+      Math.max(80, userTerms.length)
     );
     if (ckpt) await ckpt.saveJson("term_hints.json", merged);
     return merged;
@@ -225,7 +228,7 @@ export async function correctTranscriptWindows(
             {
               role: "user",
               content: [
-                `Technical Terms: ${termHints.slice(0, 60).join(", ") || "None"}`,
+                `Technical Terms: ${termHints.join(", ") || "None"}`,
                 prevIndices.length > 0 ? `\nPREVIOUS CONTEXT:\n${formatLines(prevIndices)}` : "",
                 `\nTARGET SEGMENTS TO CHECK:\n${formatLines(targetIndices)}`,
                 nextIndices.length > 0 ? `\nFOLLOWING CONTEXT:\n${formatLines(nextIndices)}` : "",
@@ -394,7 +397,7 @@ export async function classifyAndCorrectTranscriptWindows(
             {
               role: "user",
               content: [
-                `Technical Terms: ${termHints.slice(0, 60).join(", ") || "None"}`,
+                `Technical Terms: ${termHints.join(", ") || "None"}`,
                 prevIndices.length > 0 ? `\nPREVIOUS CONTEXT:\n${formatContext(prevIndices)}` : "",
                 `\nTARGET SEGMENTS:\n${formatTarget(targetIndices)}`,
                 nextIndices.length > 0 ? `\nFOLLOWING CONTEXT:\n${formatContext(nextIndices)}` : "",

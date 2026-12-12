@@ -6,7 +6,8 @@ import { stripJsonFences } from "@lecture-assistant/shared";
 import { isRateLimitError, parseRetryAfterMs } from "./quota.js";
 
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
-export const DEFAULT_GROQ_LLM_MODEL = "llama-3.3-70b-versatile";
+export const DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-120b";
+export const SECONDARY_GROQ_LLM_MODEL = "openai/gpt-oss-20b";
 export const DEFAULT_LLM_MAX_TOKENS = 4000;
 export const MAX_LLM_RETRIES = 3;
 export const RETRY_BACKOFF_MS = [1000, 3000, 8000] as const;
@@ -70,6 +71,7 @@ export interface OpenRouterClientOptions {
   fallbackModel?: string;
   groqApiKey?: string;
   groqModel?: string;
+  groqFallbackModel?: string;
   minIntervalMs?: number;
   maxRetries?: number;
   timeoutMs?: number;
@@ -101,12 +103,30 @@ function parseGroqRetryWaitMs(err: unknown, nowMs: number): number {
   return 15_000;
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return /\b404\b|model_not_found/i.test(String(err));
+  }
+  const obj = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error?: { code?: unknown; message?: unknown };
+  };
+  const status = Number(obj.status ?? obj.statusCode);
+  const code = String(obj.code ?? obj.error?.code ?? "").toLowerCase();
+  const msg = String(obj.message ?? obj.error?.message ?? err);
+  return status === 404 || code === "model_not_found" || /\bmodel_not_found\b/i.test(msg);
+}
+
 export class OpenRouterClient {
   private readonly openrouterClient: OpenAI | null;
   private readonly groqClient: Groq | null;
   private readonly primaryModel: string;
   private readonly fallbackModel: string;
   private readonly groqModel: string;
+  private readonly groqFallbackModel: string;
   private readonly candidates: ModelCandidate[] = [];
   private readonly minIntervalMs: number;
   private readonly maxRetries: number;
@@ -115,6 +135,8 @@ export class OpenRouterClient {
   private readonly nowFn: () => number;
   private readonly healthMap: Map<string, ModelHealthRecord>;
   private selectedPrimaryKey: string | null = null;
+  private groqSkippedForJob = false;
+  private loggedGroq404 = false;
   private lastRequestAt = 0;
   private paceQueue: Promise<void> = Promise.resolve();
   public readonly events: LLMCallEvent[] = [];
@@ -123,6 +145,10 @@ export class OpenRouterClient {
     this.primaryModel = (opts.primaryModel ?? "").trim();
     this.fallbackModel = opts.fallbackModel?.trim() || "";
     this.groqModel = opts.groqModel?.trim() || DEFAULT_GROQ_LLM_MODEL;
+    this.groqFallbackModel =
+      opts.groqFallbackModel !== undefined
+        ? opts.groqFallbackModel.trim()
+        : SECONDARY_GROQ_LLM_MODEL;
     const groqApiKey = opts.groqApiKey?.trim() || "";
 
     const hasOpenRouter = Boolean(opts.apiKey?.trim() || opts.openrouterClient) && Boolean(this.primaryModel);
@@ -159,7 +185,7 @@ export class OpenRouterClient {
         })
       : null;
 
-    // Order: OPENROUTER_MODEL, then Groq (default fallback), then OPENROUTER_FALLBACK_MODEL
+    // Order: OPENROUTER_MODEL, then Groq (120b, then 20b), then OPENROUTER_FALLBACK_MODEL
     if (this.openrouterClient && this.primaryModel) {
       this.candidates.push({
         provider: "openrouter",
@@ -173,6 +199,13 @@ export class OpenRouterClient {
         model: this.groqModel,
         key: `groq:${this.groqModel}`,
       });
+      if (this.groqFallbackModel && this.groqFallbackModel !== this.groqModel) {
+        this.candidates.push({
+          provider: "groq",
+          model: this.groqFallbackModel,
+          key: `groq:${this.groqFallbackModel}`,
+        });
+      }
     }
     if (this.openrouterClient && this.fallbackModel && this.fallbackModel !== this.primaryModel) {
       this.candidates.push({
@@ -269,7 +302,8 @@ export class OpenRouterClient {
 
   public getHealthSummary(): ModelHealthSummaryItem[] {
     return this.candidates.map((cand) => {
-      const healthy = this.isModelHealthy(cand);
+      const skipped = cand.provider === "groq" && this.groqSkippedForJob;
+      const healthy = !skipped && this.isModelHealthy(cand);
       const rec = this.getOrCreateHealthRecord(cand);
       return {
         key: rec.key,
@@ -322,7 +356,8 @@ export class OpenRouterClient {
         messages,
         temperature,
         max_tokens: maxTokens,
-      })) as typeof resp;
+        reasoning_effort: "low",
+      } as unknown as Parameters<Groq["chat"]["completions"]["create"]>[0])) as typeof resp;
     } else {
       if (!this.openrouterClient) {
         throw new LLMClientError("OpenRouter client is not configured.");
@@ -388,11 +423,43 @@ export class OpenRouterClient {
     );
   }
 
+  private async handleGroqModelNotFound(err: unknown): Promise<void> {
+    this.groqSkippedForJob = true;
+    if (this.loggedGroq404) return;
+    this.loggedGroq404 = true;
+
+    const exactMsg =
+      err instanceof Error
+        ? err.message
+        : typeof err === "object" && err !== null && "message" in err
+        ? String((err as { message?: unknown }).message)
+        : String(err);
+    console.warn(exactMsg);
+    this.notify(exactMsg);
+
+    if (this.groqClient?.models?.list) {
+      try {
+        const listResp = await this.groqClient.models.list();
+        const ids = (listResp?.data ?? [])
+          .map((m) => m.id)
+          .filter((id): id is string => Boolean(id));
+        const idsLine = `Available Groq model IDs: ${ids.join(", ") || "(none)"}`;
+        console.log(idsLine);
+        this.notify(idsLine);
+      } catch (listErr) {
+        const listMsg = listErr instanceof Error ? listErr.message : String(listErr);
+        console.warn(`Could not list Groq models: ${listMsg}`);
+      }
+    }
+    this.notify("Skipping Groq LLM for this job due to 404 model_not_found.");
+  }
+
   private async callModelWithRetries(
     candidate: ModelCandidate,
     messages: ChatMessage[],
     temperature: number,
-    maxTokens: number
+    maxTokens: number,
+    hasNextGroqCandidate: boolean
   ): Promise<{ content: string; attempts: number }> {
     let lastError: unknown;
     let attempt = 0;
@@ -408,8 +475,16 @@ export class OpenRouterClient {
         this.recordSuccess(candidate);
         return { content, attempts: attempt + 1 };
       } catch (err: unknown) {
-        // Respect Groq LLM rate limits (429 + retry-after: wait, never fail the job or trip breaker)
+        if (candidate.provider === "groq" && isModelNotFoundError(err)) {
+          await this.handleGroqModelNotFound(err);
+          throw err;
+        }
+
+        // Respect Groq LLM rate limits (429): switch to secondary Groq model if available, else wait retry-after
         if (candidate.provider === "groq" && isRateLimitError(err)) {
+          if (hasNextGroqCandidate) {
+            throw err;
+          }
           const waitMs = parseGroqRetryWaitMs(err, this.nowFn());
           this.notify(
             `Groq LLM '${candidate.model}' hit 429 rate limit; waiting ${(waitMs / 1000).toFixed(1)}s before retrying.`
@@ -436,7 +511,8 @@ export class OpenRouterClient {
         }
 
         if (attempt < this.maxRetries) {
-          const delayMs = RETRY_BACKOFF_MS[attempt - 1] ?? 8000;
+          const retryAfterMs = isRateLimitError(err) ? parseRetryAfterMs(err, this.nowFn()) : null;
+          const delayMs = retryAfterMs ?? (RETRY_BACKOFF_MS[attempt - 1] ?? 8000);
           this.notify(
             `${candidate.provider} model ${candidate.model} failed (${errMsg}); retrying in ${(
               delayMs / 1000
@@ -458,8 +534,12 @@ export class OpenRouterClient {
 
     const probeMessages: ChatMessage[] = [{ role: "user", content: "Reply with OK." }];
     let firstHealthy: ModelCandidate | null = null;
+    let firstRateLimitedGroq: ModelCandidate | null = null;
 
     for (const cand of this.candidates) {
+      if (cand.provider === "groq" && this.groqSkippedForJob) {
+        continue;
+      }
       if (!this.isModelHealthy(cand)) {
         continue;
       }
@@ -477,10 +557,13 @@ export class OpenRouterClient {
           }
         }
       } catch (err) {
+        if (cand.provider === "groq" && isModelNotFoundError(err)) {
+          await this.handleGroqModelNotFound(err);
+          continue;
+        }
         if (cand.provider === "groq" && isRateLimitError(err)) {
-          // Groq 429 means it's reachable; keep it eligible if OpenRouter failed
-          if (!firstHealthy) {
-            firstHealthy = cand;
+          if (!firstRateLimitedGroq) {
+            firstRateLimitedGroq = cand;
           }
           continue;
         }
@@ -490,18 +573,21 @@ export class OpenRouterClient {
       }
     }
 
-    if (firstHealthy) {
-      this.selectedPrimaryKey = firstHealthy.key;
-      this.notify(`Health check selected primary LLM: ${firstHealthy.key}`);
+    const chosen = firstHealthy ?? firstRateLimitedGroq;
+    if (chosen) {
+      this.selectedPrimaryKey = chosen.key;
+      this.notify(`Health check selected primary LLM: ${chosen.key}`);
     } else {
       this.notify("Health check: no healthy LLM candidates responded.");
     }
 
-    return firstHealthy;
+    return chosen;
   }
 
   private getOrderedHealthyCandidates(): ModelCandidate[] {
-    const healthy = this.candidates.filter((c) => this.isModelHealthy(c));
+    const healthy = this.candidates.filter(
+      (c) => !(c.provider === "groq" && this.groqSkippedForJob) && this.isModelHealthy(c)
+    );
     if (!this.selectedPrimaryKey) return healthy;
     const primaryIdx = healthy.findIndex((c) => c.key === this.selectedPrimaryKey);
     if (primaryIdx <= 0) return healthy;
@@ -525,13 +611,18 @@ export class OpenRouterClient {
     const errors: string[] = [];
     for (let i = 0; i < ordered.length; i++) {
       const cand = ordered[i];
+      if (cand.provider === "groq" && this.groqSkippedForJob) continue;
+      const hasNextGroqCandidate =
+        cand.provider === "groq" &&
+        ordered.slice(i + 1).some((next) => next.provider === "groq");
       const fallbackUsed = i > 0 || cand.key !== this.candidates[0]?.key;
       try {
         const { content, attempts } = await this.callModelWithRetries(
           cand,
           messages,
           temperature,
-          maxTokens
+          maxTokens,
+          hasNextGroqCandidate
         );
         this.events.push({
           model: cand.model,
