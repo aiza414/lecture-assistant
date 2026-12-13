@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   CheckCircle2,
@@ -33,6 +34,7 @@ const STATUS_BADGES: Record<string, { label: string; classes: string }> = {
 };
 
 export default function LibraryPage() {
+  const router = useRouter();
   const configured = isSupabaseConfigured();
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -47,8 +49,17 @@ export default function LibraryPage() {
       return;
     }
     setError(null);
+    let redirected = false;
     try {
       const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (!session) {
+        redirected = true;
+        router.replace("/login");
+        return;
+      }
       const [lecturesRes, jobsRes] = await Promise.all([
         supabase.from("lectures").select("*").order("created_at", { ascending: false }),
         supabase.from("jobs").select("*").order("created_at", { ascending: false }),
@@ -72,9 +83,11 @@ export default function LibraryPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!redirected) {
+        setLoading(false);
+      }
     }
-  }, [configured]);
+  }, [configured, router]);
 
   useEffect(() => {
     void loadLectures();
@@ -143,11 +156,19 @@ export default function LibraryPage() {
       return;
     }
     setBusyId(lecture.id);
+    setError(null);
     try {
       const supabase = getSupabaseClient();
-      const { error: err } = await supabase.from("lectures").delete().eq("id", lecture.id);
+      const { data, error: err } = await supabase
+        .from("lectures")
+        .delete()
+        .eq("id", lecture.id)
+        .select();
       if (err) throw new Error(err.message);
-      setEntries((prev) => prev.filter((item) => item.lecture.id !== lecture.id));
+      if (!data || data.length === 0) {
+        throw new Error("Delete failed: no matching lecture row was deleted.");
+      }
+      await loadLectures();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -352,9 +373,11 @@ export default function LibraryPage() {
                       disabled={isBusy}
                       onClick={() => void handleDelete(lecture)}
                       title="Delete lecture"
-                      className="inline-flex items-center rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                      aria-label={`Delete ${lecture.title}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
                     </button>
                   </div>
                 </div>
