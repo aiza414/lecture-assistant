@@ -33,7 +33,12 @@ export function isSupabaseConfigured(): boolean {
   return url.length > 0 && anonKey.length > 0;
 }
 
+let browserClient: SupabaseClient | null = null;
+
 export function getSupabaseClient(): SupabaseClient {
+  if (browserClient) {
+    return browserClient;
+  }
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ?? "";
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? "";
   if (!url || !anonKey) {
@@ -41,7 +46,14 @@ export function getSupabaseClient(): SupabaseClient {
       "Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY in environment."
     );
   }
-  return createClient(url, anonKey, {
-    auth: { persistSession: false },
+  const client = createClient(url, anonKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+    },
   });
+  if (typeof window !== "undefined") {
+    browserClient = client;
+  }
+  return client;
 }
