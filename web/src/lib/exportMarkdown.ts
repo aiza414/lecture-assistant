@@ -1,5 +1,64 @@
-import { buildTableOfContents, wrapRtlLinesWithUnicodeIsolates } from "@lecture-assistant/shared";
+import {
+  buildTableOfContents,
+  deduplicateMarkdownBullets,
+  wrapRtlLinesWithUnicodeIsolates,
+} from "@lecture-assistant/shared";
 import type { LectureRow, NotesRow, QuizRow } from "./types";
+
+/**
+ * Strip embedded H1 title, Table of Contents, and Glossary sections from saved notes_markdown
+ * so the final Markdown export has each exactly once.
+ */
+export function extractCleanNotesBody(notesMarkdown: string): string {
+  const lines = notesMarkdown.split(/\r?\n/);
+  const out: string[] = [];
+  let skippingSection: "toc" | "glossary" | null = null;
+  let seenContent = false;
+
+  for (const line of lines) {
+    const h1Match = line.match(/^#\s+/);
+    if (h1Match) {
+      skippingSection = null;
+      continue;
+    }
+
+    const h2Match = line.match(/^##\s+(.*)$/);
+    if (h2Match) {
+      const heading = h2Match[1].trim().toLowerCase();
+      if (heading === "table of contents") {
+        skippingSection = "toc";
+        continue;
+      }
+      if (heading === "key-terms glossary" || heading === "glossary") {
+        skippingSection = "glossary";
+        continue;
+      }
+      skippingSection = null;
+      seenContent = true;
+      out.push(line);
+      continue;
+    }
+
+    if (skippingSection === "toc") {
+      if (line.trim() === "---") {
+        skippingSection = null;
+      }
+      continue;
+    }
+    if (skippingSection === "glossary") {
+      continue;
+    }
+
+    if (!seenContent && line.trim() === "---") {
+      continue;
+    }
+
+    if (line.trim()) seenContent = true;
+    out.push(line);
+  }
+
+  return deduplicateMarkdownBullets(out.join("\n").trim());
+}
 
 /**
  * Assemble a self-contained Markdown study pack for downloading or copying.
@@ -9,6 +68,22 @@ export function buildMarkdownExport(
   notes: NotesRow,
   quiz?: QuizRow | null
 ): string {
+  const cleanBody = extractCleanNotesBody(notes.notes_markdown);
+  const glossaryLines: string[] = [];
+  if (Array.isArray(notes.glossary) && notes.glossary.length > 0) {
+    glossaryLines.push("## Glossary");
+    glossaryLines.push("");
+    glossaryLines.push("| Term | Definition | Location |");
+    glossaryLines.push("| --- | --- | --- |");
+    for (const item of notes.glossary) {
+      const term = item.term.replace(/\|/g, "\\|");
+      const def = item.definition.replace(/\|/g, "\\|");
+      const loc = item.location.replace(/\|/g, "\\|");
+      glossaryLines.push(`| ${term} | ${def} | ${loc} |`);
+    }
+  }
+  const glossaryBlock = glossaryLines.join("\n").trim();
+
   const lines: string[] = [];
   lines.push(`# ${lecture.title}`);
   lines.push("");
@@ -24,7 +99,8 @@ export function buildMarkdownExport(
   lines.push(meta.join(" | "));
   lines.push("");
 
-  const toc = notes.toc_markdown?.trim() || buildTableOfContents(notes.notes_markdown);
+  const tocSource = [cleanBody, glossaryBlock].filter(Boolean).join("\n\n");
+  const toc = buildTableOfContents(tocSource);
   if (toc) {
     lines.push(toc);
     lines.push("");
@@ -32,20 +108,13 @@ export function buildMarkdownExport(
 
   lines.push("---");
   lines.push("");
-  lines.push(notes.notes_markdown.trim());
-  lines.push("");
-
-  if (Array.isArray(notes.glossary) && notes.glossary.length > 0) {
-    lines.push("## Glossary");
+  if (cleanBody) {
+    lines.push(cleanBody);
     lines.push("");
-    lines.push("| Term | Definition | Location |");
-    lines.push("| --- | --- | --- |");
-    for (const item of notes.glossary) {
-      const term = item.term.replace(/\|/g, "\\|");
-      const def = item.definition.replace(/\|/g, "\\|");
-      const loc = item.location.replace(/\|/g, "\\|");
-      lines.push(`| ${term} | ${def} | ${loc} |`);
-    }
+  }
+
+  if (glossaryBlock) {
+    lines.push(glossaryBlock);
     lines.push("");
   }
 

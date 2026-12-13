@@ -39,11 +39,28 @@ const AUDIO_UPLOAD_EXTENSIONS = new Set([
   ".mp3",
   ".m4a",
   ".wav",
+  ".mp4",
+  ".mkv",
+  ".mov",
   ".webm",
   ".ogg",
   ".flac",
   ".aac",
 ]);
+
+const DOCUMENT_UPLOAD_EXTENSIONS = new Set([".pdf", ".docx", ".pptx", ".ppt", ".txt", ".md"]);
+
+function normalizeLocalInputPath(raw: string): string {
+  let cleaned = raw.trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
 
 function getExtension(name: string): string {
   const idx = name.lastIndexOf(".");
@@ -85,9 +102,86 @@ export default function HomePage() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [bucketWarning, setBucketWarning] = useState<string | null>(null);
+  const [loading, setLoading] = useState(configured);
+  const [hasSession, setHasSession] = useState(!configured);
 
   useEffect(() => {
-    if (tab !== "upload" || !configured) return;
+    if (!configured) {
+      setLoading(false);
+      setHasSession(true);
+      return;
+    }
+
+    let cancelled = false;
+    let settled = false;
+    let subscription: { unsubscribe: () => void } | null = null;
+
+    const timeoutId = window.setTimeout(() => {
+      if (cancelled || settled) return;
+      settled = true;
+      setHasSession(false);
+      setLoading(false);
+      router.replace("/login");
+    }, 5000);
+
+    try {
+      const supabase = getSupabaseClient();
+      const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+        if (cancelled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        setHasSession(Boolean(session));
+        setLoading(false);
+        if (!session) {
+          router.replace("/login");
+        }
+      });
+      subscription = data.subscription;
+
+      void (async () => {
+        try {
+          const {
+            data: { session },
+          } = await supabase.auth.getSession();
+          if (cancelled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          setHasSession(Boolean(session));
+          if (!session) {
+            router.replace("/login");
+          }
+        } catch {
+          if (!cancelled) {
+            settled = true;
+            window.clearTimeout(timeoutId);
+            setHasSession(false);
+            router.replace("/login");
+          }
+        } finally {
+          if (!cancelled) {
+            setLoading(false);
+          }
+        }
+      })();
+    } catch {
+      if (!cancelled) {
+        settled = true;
+        window.clearTimeout(timeoutId);
+        setHasSession(false);
+        setLoading(false);
+        router.replace("/login");
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      subscription?.unsubscribe();
+    };
+  }, [configured, router]);
+
+  useEffect(() => {
+    if (tab !== "upload" || !configured || !hasSession) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -108,7 +202,7 @@ export default function HomePage() {
     return () => {
       cancelled = true;
     };
-  }, [tab, configured]);
+  }, [tab, configured, hasSession]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -138,6 +232,13 @@ export default function HomePage() {
     setSubmitting(true);
     try {
       const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (!session) {
+        router.replace("/login");
+        return;
+      }
 
       if (tab === "url") {
         if (!sourceUrl.trim()) {
@@ -148,23 +249,25 @@ export default function HomePage() {
           throw new Error("Please paste lecture text or a transcript.");
         }
       } else if (tab === "local_path") {
-        if (!localPath.trim()) {
+        if (!normalizeLocalInputPath(localPath)) {
           throw new Error("Please provide a file path on your worker machine.");
         }
       } else if (tab === "upload") {
         if (!selectedFile) {
-          throw new Error("Please choose an audio file to upload.");
+          throw new Error("Please choose a file to upload.");
         }
         const ext = getExtension(selectedFile.name);
-        if (!AUDIO_UPLOAD_EXTENSIONS.has(ext)) {
+        const isAudioOrVideo = AUDIO_UPLOAD_EXTENSIONS.has(ext);
+        const isDocument = DOCUMENT_UPLOAD_EXTENSIONS.has(ext);
+        if (!isAudioOrVideo && !isDocument) {
           throw new Error(
-            "Browser uploads support audio only (max 45 MB). Please use the Local Path option instead."
+            "Unsupported file type. Supported uploads: audio/video (.mp3, .m4a, .wav, .mp4, .mkv, .webm) and documents (.pdf, .docx, .pptx, .txt, .md)."
           );
         }
-        inputType = "upload";
+        inputType = isDocument ? "document" : "upload";
 
         let fileToUpload = selectedFile;
-        if (compressAudio) {
+        if (isAudioOrVideo && compressAudio) {
           setStatusMessage("Compressing audio in browser (16 kHz mono WAV)...");
           try {
             fileToUpload = await compressMediaToAudioOnlyFile(selectedFile);
@@ -207,16 +310,19 @@ export default function HomePage() {
         }
       }
 
+      const effectiveScriptPreference: ScriptPreference =
+        language === "en" ? "english" : scriptPreference;
+
       const validated = CreateLectureJobInputSchema.parse({
         input_type: inputType,
         source_url: tab === "url" ? sourceUrl.trim() : undefined,
         storage_path: storagePath,
-        local_path: tab === "local_path" ? localPath.trim() : undefined,
+        local_path: tab === "local_path" ? normalizeLocalInputPath(localPath) : undefined,
         raw_text: tab === "text" ? rawText.trim() : undefined,
         title: resolvedTitle,
         subject: subject.trim(),
         language,
-        script_preference: scriptPreference,
+        script_preference: effectiveScriptPreference,
         technical_terms: parsedTerms,
         reference_url: referenceUrl.trim() || undefined,
         reference_text: referenceText.trim() || undefined,
@@ -289,6 +395,19 @@ export default function HomePage() {
     );
   };
 
+  if (loading) {
+    return (
+      <div className="mx-auto flex max-w-3xl items-center justify-center rounded-2xl border border-slate-200 bg-white py-20 text-sm text-slate-500 shadow-sm">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin text-blue-600" />
+        Checking session...
+      </div>
+    );
+  }
+
+  if (configured && !hasSession) {
+    return null;
+  }
+
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
@@ -335,13 +454,13 @@ export default function HomePage() {
               id="source-url"
               type="url"
               required
-              placeholder="https://www.youtube.com/watch?v=... or https://example.com/lecture.mp3"
+              placeholder="https://example.com/lecture.mp3"
               value={sourceUrl}
               onChange={(e) => setSourceUrl(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             />
             <p className="text-xs text-slate-500">
-              Supports YouTube lectures, direct media URLs (.mp3, .m4a, .mp4, .wav), and web lecture notes/articles.
+              Direct media links (.mp3, .m4a, .mp4, .wav) and web articles are supported. Links from video platforms like YouTube, TikTok and others may not work; upload the file instead if it fails.
             </p>
           </div>
         )}
@@ -354,12 +473,12 @@ export default function HomePage() {
               </div>
             )}
             <label htmlFor="file-upload" className="block text-sm font-medium text-slate-800">
-              Audio Upload (secondary path — max 45 MB)
+              File Upload — Audio/Video or Document (max 45 MB)
             </label>
             <input
               id="file-upload"
               type="file"
-              accept=".mp3,.m4a,.wav,.webm,.ogg,.flac,.aac"
+              accept=".mp3,.m4a,.wav,.mp4,.mkv,.mov,.webm,.ogg,.flac,.aac,.pdf,.docx,.pptx,.txt,.md"
               onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
               className="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-sm text-slate-700 file:mr-4 file:rounded-md file:border-0 file:bg-blue-600 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-blue-700"
             />
@@ -455,7 +574,7 @@ export default function HomePage() {
           </div>
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-4">
+        <div className={`grid gap-4 ${language === "en" ? "sm:grid-cols-3" : "sm:grid-cols-4"}`}>
           <div>
             <label htmlFor="language" className="mb-1 block text-xs font-medium text-slate-700">
               Language
@@ -471,23 +590,25 @@ export default function HomePage() {
               <option value="ur">Urdu</option>
             </select>
           </div>
-          <div>
-            <label htmlFor="script" className="mb-1 block text-xs font-medium text-slate-700">
-              Script Preference
-            </label>
-            <select
-              id="script"
-              value={scriptPreference}
-              onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            >
-              {SCRIPT_PREFERENCE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          {language !== "en" && (
+            <div>
+              <label htmlFor="script" className="mb-1 block text-xs font-medium text-slate-700">
+                Script Preference
+              </label>
+              <select
+                id="script"
+                value={scriptPreference}
+                onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+              >
+                {SCRIPT_PREFERENCE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div>
             <label htmlFor="num-questions" className="mb-1 block text-xs font-medium text-slate-700">
               Quiz Questions
@@ -617,10 +738,7 @@ export default function HomePage() {
           </div>
         )}
 
-        <div className="flex items-center justify-between pt-1">
-          <p className="text-xs text-slate-500">
-            Queued jobs are processed by your local worker (<code className="rounded bg-slate-100 px-1">npm run worker</code>).
-          </p>
+        <div className="flex items-center justify-end pt-1">
           <button
             type="submit"
             disabled={submitting || !configured}

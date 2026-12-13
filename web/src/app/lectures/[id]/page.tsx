@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import {
   Activity,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   FileText,
   HelpCircle,
   Loader2,
+  Trash2,
 } from "lucide-react";
 import { JobProgressPanel } from "@/components/JobProgressPanel";
 import { NotesViewer } from "@/components/NotesViewer";
@@ -30,6 +31,7 @@ type DetailTab = "notes" | "quiz" | "transcript" | "job";
 
 export default function LectureDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const lectureId = params?.id ?? "";
   const configured = isSupabaseConfigured();
 
@@ -43,6 +45,8 @@ export default function LectureDetailPage() {
   const [activeTab, setActiveTab] = useState<DetailTab>("notes");
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fetchAll = useCallback(async () => {
@@ -50,8 +54,17 @@ export default function LectureDetailPage() {
       setLoading(false);
       return;
     }
+    let redirected = false;
     try {
       const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (!session) {
+        redirected = true;
+        router.replace("/login");
+        return;
+      }
       const [lecRes, jobRes, eventsRes, notesRes, quizRes, segRes] = await Promise.all([
         supabase.from("lectures").select("*").eq("id", lectureId).maybeSingle(),
         supabase
@@ -104,9 +117,11 @@ export default function LectureDetailPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!redirected) {
+        setLoading(false);
+      }
     }
-  }, [configured, lectureId]);
+  }, [configured, lectureId, router]);
 
   useEffect(() => {
     void fetchAll();
@@ -148,6 +163,33 @@ export default function LectureDetailPage() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function handleDelete() {
+    if (!lecture) return;
+    if (!window.confirm(`Delete "${lecture.title}" and all generated notes & quizzes?`)) {
+      return;
+    }
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error: err } = await supabase
+        .from("lectures")
+        .delete()
+        .eq("id", lecture.id)
+        .select();
+      if (err) throw new Error(err.message);
+      if (!data || data.length === 0) {
+        throw new Error("Delete failed: no matching lecture row was deleted.");
+      }
+      router.push("/library");
+      router.refresh();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -224,18 +266,39 @@ export default function LectureDetailPage() {
             </div>
           </div>
 
-          {lecture.source_url && (
-            <a
-              href={lecture.source_url}
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs font-medium text-blue-600 hover:underline"
+          <div className="flex items-center gap-3">
+            {lecture.source_url && (
+              <a
+                href={lecture.source_url}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs font-medium text-blue-600 hover:underline"
+              >
+                Open Original Source &rarr;
+              </a>
+            )}
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => void handleDelete()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
             >
-              Open Original Source &rarr;
-            </a>
-          )}
+              {deleting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              <span>{deleting ? "Deleting..." : "Delete"}</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {deleteError && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          {deleteError}
+        </div>
+      )}
 
       {latestJob && latestJob.status !== "completed" && activeTab !== "job" && (
         <JobProgressPanel
