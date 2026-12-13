@@ -6,8 +6,8 @@ Pure Node.js + TypeScript monorepo that converts lecture URLs, audio/video recor
 
 - **`shared/` (`@lecture-assistant/shared`)**: Zod schemas, TypeScript types, Markdown Table of Contents builder, and quiz grading utilities.
 - **`worker/` (`@lecture-assistant/worker`)**: Local Node.js pipeline & Supabase polling worker (`ffmpeg` silence-aware chunking, Groq Whisper ASR, OpenRouter LLM map-reduce notes + glossary + quiz + verification, context adaptation, SSRF-safe URL router, document extraction, and dual local + Supabase checkpointing).
-- **`web/` (`@lecture-assistant/web`)**: Next.js 15 App Router + Tailwind CSS Web UI for submitting lectures (URL, file upload with optional 16 kHz mono WAV browser compression, pasted text, or local worker path), browsing the library, viewing notes/glossary/transcripts with KaTeX math rendering, taking gradable quizzes, and exporting Markdown.
-- **`supabase/schema.sql`**: PostgreSQL schema (`lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events`, `lecture_checkpoints`) with Row-Level Security (RLS) policies and private `lectures` storage bucket policies.
+- **`web/` (`@lecture-assistant/web`)**: Next.js 15 App Router + Tailwind CSS Web UI for submitting lectures (URL, file upload with optional 16 kHz mono WAV browser compression, pasted text, or local worker path), browsing a per-user library via Supabase Auth + RLS, viewing notes/glossary/transcripts with KaTeX math rendering, taking gradable quizzes, and exporting Markdown. Video platform links are best-effort; upload/local path are primary.
+- **`supabase/schema.sql`**: PostgreSQL schema (`lectures`, `jobs`, `transcript_segments`, `notes`, `quizzes`, `job_events`, `lecture_checkpoints`) with per-user library via Supabase Auth + RLS policies and private `lectures` storage bucket policies.
 - **`supabase/migrations/002_free_tier_and_quota.sql`**: Additive migration adding `media_path`/`media_deleted_at` retention columns, `waiting_quota` job status, and Urdu/English `language`/`script_preference` constraints.
 - **`supabase/migrations/003_partial_status.sql`**: Additive migration adding `partial` to `jobs.status`.
 
@@ -71,14 +71,10 @@ npm run build
 
 ## Deploying `web/` to Vercel
 
-This repository includes a root `vercel.json` configured for the npm workspaces monorepo:
-- **Install Command**: `npm install`
-- **Build Command**: `npm run build:shared && npm --workspace=web run build`
-- **Output Directory**: `web/.next`
-
 In your Vercel project settings:
-1. Import the GitHub repository with the **Root Directory** left as `.` (repo root).
-2. Add Environment Variables:
+1. Import the GitHub repository and set **Root Directory** to `web`.
+2. Add **only** these Environment Variables:
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-3. Deploy. Keep `npm run worker` running on your local machine (or a persistent server with `ffmpeg`) to process queued jobs.
+3. In your Supabase project's **Authentication -> URL Configuration**, make sure **Site URL** and **Redirect URLs** include both your Vercel domain (e.g., `https://your-app.vercel.app`) and `http://localhost:3000`.
+4. Deploy. Keep `npm run worker` running on your local machine (or a persistent server with `ffmpeg`) to process queued jobs. Video platform links are best-effort; upload/local path are primary.
