@@ -203,11 +203,16 @@ export async function safeFetch(
   throw new SSRFError(`Too many redirects (> ${maxRedirects}).`);
 }
 
-export async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+export async function readResponseTextWithLimit(
+  response: Response,
+  maxBytes: number,
+  timeoutMs = 120_000
+): Promise<string> {
   const contentLen = Number(response.headers.get("content-length") ?? "0");
   if (contentLen > maxBytes) {
     throw new Error(`Response size (${contentLen} bytes) exceeds limit (${maxBytes} bytes).`);
   }
+  const deadline = Date.now() + timeoutMs;
   const reader = response.body?.getReader();
   if (!reader) {
     const txt = await response.text();
@@ -220,7 +225,17 @@ export async function readResponseTextWithLimit(response: Response, maxBytes: nu
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
-    const { done, value } = await reader.read();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    const { done, value } = await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s.`)), remaining)
+      ),
+    ]);
     if (done) break;
     if (value) {
       total += value.byteLength;
@@ -237,7 +252,8 @@ export async function readResponseTextWithLimit(response: Response, maxBytes: nu
 export async function streamResponseToFile(
   response: Response,
   destPath: string,
-  maxBytes: number
+  maxBytes: number,
+  timeoutMs = 120_000
 ): Promise<number> {
   const contentLen = Number(response.headers.get("content-length") ?? "0");
   if (contentLen > maxBytes) {
@@ -246,6 +262,7 @@ export async function streamResponseToFile(
 
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   const ws = fs.createWriteStream(destPath);
+  const deadline = Date.now() + timeoutMs;
   let total = 0;
 
   try {
@@ -260,7 +277,17 @@ export async function streamResponseToFile(
     }
 
     while (true) {
-      const { done, value } = await reader.read();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s.`);
+      }
+      const { done, value } = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s.`)), remaining)
+        ),
+      ]);
       if (done) break;
       if (value) {
         total += value.byteLength;

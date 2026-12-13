@@ -8,13 +8,8 @@ import {
 } from "@lecture-assistant/shared";
 import { loadSettings } from "./config.js";
 import { extractTextFromDocument } from "./documents.js";
-import {
-  runAudioPipeline,
-  runDocumentPipeline,
-  runTextPipeline,
-  runUrlPipeline,
-  type PipelineOutput,
-} from "./pipeline.js";
+import { normalizeLocalPath } from "./inputRouter.js";
+import { runRoutedPipeline, type PipelineOutput } from "./pipeline.js";
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -48,7 +43,10 @@ async function main(): Promise<void> {
   }
 
   const baseCwd = process.env.INIT_CWD || process.cwd();
-  const resolveInputPath = (p: string) => (path.isAbsolute(p) ? p : path.resolve(baseCwd, p));
+  const resolveInputPath = (p: string) => {
+    const normalized = normalizeLocalPath(p);
+    return path.isAbsolute(normalized) ? normalized : path.resolve(baseCwd, normalized);
+  };
 
   const settings = loadSettings();
   if (values["out-dir"]) {
@@ -82,17 +80,21 @@ async function main(): Promise<void> {
 
   const log = (msg: string) => console.log(msg);
 
-  let result: PipelineOutput;
-  if (values.url) {
-    result = await runUrlPipeline(values.url, { settings, options, onProgress: log });
-  } else if (values.audio) {
-    result = await runAudioPipeline(resolveInputPath(values.audio), { settings, options, onProgress: log });
-  } else if (values.doc) {
-    result = await runDocumentPipeline(resolveInputPath(values.doc), { settings, options, onProgress: log });
-  } else {
-    const rawText = values.text ?? fs.readFileSync(resolveInputPath(values["text-file"]!), "utf-8");
-    result = await runTextPipeline(rawText, { settings, options, onProgress: log });
-  }
+  const routedInput = values.url
+    ? { sourceUrl: values.url }
+    : values.audio
+    ? { filePath: resolveInputPath(values.audio) }
+    : values.doc
+    ? { filePath: resolveInputPath(values.doc) }
+    : values.text
+    ? { rawText: values.text }
+    : { filePath: resolveInputPath(values["text-file"]!) };
+
+  const result: PipelineOutput = await runRoutedPipeline(routedInput, {
+    settings,
+    options,
+    onProgress: log,
+  });
 
   const summary = {
     runId: result.runId,

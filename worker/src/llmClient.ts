@@ -9,15 +9,18 @@ const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 export const DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-120b";
 export const SECONDARY_GROQ_LLM_MODEL = "openai/gpt-oss-20b";
 export const DEFAULT_LLM_MAX_TOKENS = 4000;
+export const DEFAULT_LLM_TIMEOUT_MS = 90_000;
 export const MAX_LLM_RETRIES = 3;
 export const RETRY_BACKOFF_MS = [1000, 3000, 8000] as const;
 export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 3;
 export const CIRCUIT_BREAKER_COOLDOWN_MS = 10 * 60 * 1000;
 
 export class LLMClientError extends Error {
-  constructor(message: string) {
+  public readonly switchModelImmediately: boolean;
+  constructor(message: string, opts?: { switchModelImmediately?: boolean }) {
     super(message);
     this.name = "LLMClientError";
+    this.switchModelImmediately = Boolean(opts?.switchModelImmediately);
   }
 }
 
@@ -130,6 +133,7 @@ export class OpenRouterClient {
   private readonly candidates: ModelCandidate[] = [];
   private readonly minIntervalMs: number;
   private readonly maxRetries: number;
+  private readonly timeoutMs: number;
   private readonly onNotice?: (msg: string) => void;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly nowFn: () => number;
@@ -163,6 +167,7 @@ export class OpenRouterClient {
 
     this.minIntervalMs = opts.minIntervalMs ?? 2500;
     this.maxRetries = Math.min(MAX_LLM_RETRIES, Math.max(1, opts.maxRetries ?? MAX_LLM_RETRIES));
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
     this.onNotice = opts.onNotice;
     this.sleepFn = opts.sleepFn ?? defaultSleep;
     this.nowFn = opts.nowFn ?? (() => Date.now());
@@ -173,7 +178,7 @@ export class OpenRouterClient {
         new OpenAI({
           baseURL: OPENROUTER_BASE_URL,
           apiKey: opts.apiKey,
-          timeout: opts.timeoutMs ?? 120_000,
+          timeout: this.timeoutMs,
         })
       : null;
 
@@ -181,18 +186,11 @@ export class OpenRouterClient {
       ? opts.groqClient ??
         new Groq({
           apiKey: groqApiKey,
-          timeout: opts.timeoutMs ?? 120_000,
+          timeout: this.timeoutMs,
         })
       : null;
 
-    // Order: OPENROUTER_MODEL, then Groq (120b, then 20b), then OPENROUTER_FALLBACK_MODEL
-    if (this.openrouterClient && this.primaryModel) {
-      this.candidates.push({
-        provider: "openrouter",
-        model: this.primaryModel,
-        key: `openrouter:${this.primaryModel}`,
-      });
-    }
+    // Order: Groq (GROQ_LLM_MODEL, default openai/gpt-oss-120b), then openai/gpt-oss-20b, then OPENROUTER_MODEL, then OPENROUTER_FALLBACK_MODEL
     if (this.groqClient && this.groqModel) {
       this.candidates.push({
         provider: "groq",
@@ -206,6 +204,13 @@ export class OpenRouterClient {
           key: `groq:${this.groqFallbackModel}`,
         });
       }
+    }
+    if (this.openrouterClient && this.primaryModel) {
+      this.candidates.push({
+        provider: "openrouter",
+        model: this.primaryModel,
+        key: `openrouter:${this.primaryModel}`,
+      });
     }
     if (this.openrouterClient && this.fallbackModel && this.fallbackModel !== this.primaryModel) {
       this.candidates.push({
@@ -347,22 +352,23 @@ export class OpenRouterClient {
       }>;
     };
 
-    if (candidate.provider === "groq") {
-      if (!this.groqClient) {
-        throw new LLMClientError("Groq client is not configured.");
+    const callProvider = async (): Promise<typeof resp> => {
+      if (candidate.provider === "groq") {
+        if (!this.groqClient) {
+          throw new LLMClientError("Groq client is not configured.");
+        }
+        return (await this.groqClient.chat.completions.create({
+          model: candidate.model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+          reasoning_effort: "low",
+        } as unknown as Parameters<Groq["chat"]["completions"]["create"]>[0])) as typeof resp;
       }
-      resp = (await this.groqClient.chat.completions.create({
-        model: candidate.model,
-        messages,
-        temperature,
-        max_tokens: maxTokens,
-        reasoning_effort: "low",
-      } as unknown as Parameters<Groq["chat"]["completions"]["create"]>[0])) as typeof resp;
-    } else {
       if (!this.openrouterClient) {
         throw new LLMClientError("OpenRouter client is not configured.");
       }
-      resp = (await this.openrouterClient.chat.completions.create(
+      return (await this.openrouterClient.chat.completions.create(
         {
           model: candidate.model,
           messages,
@@ -375,6 +381,26 @@ export class OpenRouterClient {
           },
         }
       )) as typeof resp;
+    };
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      resp = await Promise.race([
+        callProvider(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new LLMClientError(
+                  `Model '${candidate.model}' timed out after ${Math.round(this.timeoutMs / 1000)}s.`
+                )
+              ),
+            this.timeoutMs
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
     const choice = resp.choices?.[0];
@@ -399,20 +425,11 @@ export class OpenRouterClient {
       return first.content;
     }
 
-    // Never use reasoning text as the answer. If finish_reason === "length", retry ONCE with doubled max_tokens.
+    // Never use reasoning text as the answer. If finish_reason === "length", do NOT retry the same model; switch to the next.
     if (first.finishReason === "length") {
-      const doubledTokens = maxTokens * 2;
-      this.notify(
-        `Model '${candidate.model}' returned empty content with finish_reason='length' (reasoning=${first.reasoningLength} chars); retrying once with max_tokens=${doubledTokens}.`
-      );
-      const second = await this.invokeProviderOnce(candidate, messages, temperature, doubledTokens);
-      if (second.content) {
-        return second.content;
-      }
       throw new LLMClientError(
-        `Model '${candidate.model}' returned empty content after max_tokens=${doubledTokens} retry (finish_reason=${String(
-          second.finishReason
-        )}, reasoning_chars=${second.reasoningLength}).`
+        `Model '${candidate.model}' returned empty content with finish_reason='length' (reasoning=${first.reasoningLength} chars); switching to next model.`,
+        { switchModelImmediately: true }
       );
     }
 
@@ -497,6 +514,10 @@ export class OpenRouterClient {
         lastError = err;
         const errMsg = err instanceof Error ? err.message : String(err);
         this.recordFailure(candidate, errMsg);
+
+        if (err instanceof LLMClientError && err.switchModelImmediately) {
+          break;
+        }
 
         const status =
           typeof err === "object" && err !== null && "status" in err

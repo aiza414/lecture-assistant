@@ -252,22 +252,20 @@ describe("Urdu/English schema defaults & legacy normalization", () => {
 
     // 2. Generated notes & glossary contain NO Arabic-script characters even if LLM leaks Urdu or excluded segments have Urdu
     const notesLlm = {
-      completeJson: vi
+      complete: vi
         .fn()
-        .mockResolvedValueOnce({
-          topics_covered: ["Thermodynamics (حرارت)"],
-          markdown_notes:
-            "## Thermodynamics (00:00:00)\n\n- Energy is conserved (توانائی محفوظ رہتی ہے).",
-        })
-        .mockResolvedValueOnce({
-          terms: [
-            {
-              term: "Entropy",
-              definition: "Measure of disorder (بے ترتیبی).",
-              location: "00:00:00",
-            },
-          ],
-        }),
+        .mockResolvedValueOnce(
+          "## Thermodynamics (00:00:00)\n\n- Energy is conserved (توانائی محفوظ رہتی ہے)."
+        ),
+      completeJson: vi.fn().mockResolvedValueOnce({
+        terms: [
+          {
+            term: "Entropy",
+            definition: "Measure of disorder (بے ترتیبی).",
+            location: "00:00:00",
+          },
+        ],
+      }),
     } as unknown as OpenRouterClient;
 
     const bundle = await generateNotesMapReduce(

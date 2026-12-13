@@ -51,20 +51,31 @@ const ARABIC_SCRIPT_RUN_RE =
 
 /**
  * Strip any leaked Urdu/Arabic-script spans from English-only study outputs,
- * replacing them with `[unclear at hh:mm:ss]` (when a timestamp is available) or `[unclear]`.
+ * replacing them with `[unclear at hh:mm:ss]`, `[unclear at page N]`, `[unclear at slide N]`, or `[unclear]`.
  */
-export function sanitizeEnglishStudyText(text: string, fallbackTimestamp?: string): string {
+export function sanitizeEnglishStudyText(text: string, fallbackLocation?: string): string {
   if (!ARABIC_SCRIPT_RE.test(text)) return text;
+  const resolveMarker = (line: string): string => {
+    const tsMatch = line.match(/\b(\d{2}:\d{2}:\d{2})\b/);
+    if (tsMatch) return `[unclear at ${tsMatch[1]}]`;
+    const pageMatch = line.match(/\bPage\s+(\d+)\b/i);
+    if (pageMatch) return `[unclear at page ${pageMatch[1]}]`;
+    const slideMatch = line.match(/\bSlide\s+(\d+)\b/i);
+    if (slideMatch) return `[unclear at slide ${slideMatch[1]}]`;
+    if (fallbackLocation) {
+      const fbPage = fallbackLocation.match(/\bPage\s+(\d+)\b/i);
+      if (fbPage) return `[unclear at page ${fbPage[1]}]`;
+      const fbSlide = fallbackLocation.match(/\bSlide\s+(\d+)\b/i);
+      if (fbSlide) return `[unclear at slide ${fbSlide[1]}]`;
+      return `[unclear at ${fallbackLocation}]`;
+    }
+    return "[unclear]";
+  };
   return text
     .split(/\r?\n/)
     .map((line) => {
       if (!ARABIC_SCRIPT_RE.test(line)) return line;
-      const tsMatch = line.match(/\b(\d{2}:\d{2}:\d{2})\b/);
-      const marker = tsMatch
-        ? `[unclear at ${tsMatch[1]}]`
-        : fallbackTimestamp
-        ? `[unclear at ${fallbackTimestamp}]`
-        : "[unclear]";
+      const marker = resolveMarker(line);
       return line.replace(ARABIC_SCRIPT_RUN_RE, marker).replace(/\s{2,}/g, " ").trimEnd();
     })
     .join("\n");
@@ -115,6 +126,7 @@ export function normalizeChunkHeadings(md: string): string {
 
 /**
  * Build a deterministic Markdown Table of Contents from ## and ### headings.
+ * Never lists the Table of Contents heading itself.
  */
 export function buildTableOfContents(markdownBody: string): string {
   const tocLines: string[] = ["## Table of Contents", ""];
@@ -125,6 +137,7 @@ export function buildTableOfContents(markdownBody: string): string {
     if (!match) continue;
     const level = match[1].length;
     const headingText = match[2].trim();
+    if (/^table of contents$/i.test(headingText)) continue;
     const baseSlug = slugifyHeading(headingText);
     const count = seenSlugs.get(baseSlug) ?? 0;
     seenSlugs.set(baseSlug, count + 1);
@@ -137,6 +150,33 @@ export function buildTableOfContents(markdownBody: string): string {
     tocLines.push("- *(No sections detected)*");
   }
   return tocLines.join("\n");
+}
+
+/**
+ * Remove duplicate bullet lines within each heading section while preserving order and sub-items.
+ */
+export function deduplicateMarkdownBullets(markdown: string): string {
+  const out: string[] = [];
+  let seenInSection = new Set<string>();
+
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^#{1,6}\s+/.test(line)) {
+      seenInSection = new Set<string>();
+      out.push(line);
+      continue;
+    }
+    const bulletMatch = line.match(/^(\s*[-*]\s+)(.+)$/);
+    if (bulletMatch) {
+      const normalized = bulletMatch[2].trim().replace(/\s+/g, " ").toLowerCase();
+      if (normalized && seenInSection.has(normalized)) {
+        continue;
+      }
+      if (normalized) seenInSection.add(normalized);
+    }
+    out.push(line);
+  }
+
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**

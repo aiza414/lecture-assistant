@@ -11,16 +11,12 @@ import {
   type ScriptPreference,
   type TranscriptSegment,
 } from "@lecture-assistant/shared";
-import { SUPPORTED_AUDIO_VIDEO_EXTENSIONS } from "./audio.js";
 import { deleteCompletedLectureBucketFile } from "./cleanup.js";
 import { loadSettings, type WorkerSettings } from "./config.js";
 import type { ModelHealthRecord, OpenRouterClient } from "./llmClient.js";
 import type { NotesBundle } from "./notes.js";
 import {
-  runAudioPipeline,
-  runDocumentPipeline,
-  runTextPipeline,
-  runUrlPipeline,
+  runRoutedPipeline,
   type PipelineOptions,
   type PipelineOutput,
   type PipelineStep,
@@ -31,6 +27,53 @@ import { SupabaseCheckpointStore } from "./supabaseCheckpoint.js";
 import type { PracticeQuestionsPayload, QuizPayload } from "@lecture-assistant/shared";
 
 const workerModelHealthMap = new Map<string, ModelHealthRecord>();
+const JOB_EXISTS_POLL_INTERVAL_MS = 5000;
+
+export class JobDeletedError extends Error {
+  constructor(jobId: string) {
+    super(`Running job ${jobId} disappeared (deleted by user).`);
+    this.name = "JobDeletedError";
+  }
+}
+
+async function jobRowExists(supabase: SupabaseClient, jobId: string): Promise<boolean> {
+  try {
+    const query = supabase.from("jobs").select("id").eq("id", jobId);
+    if (!query || typeof (query as { maybeSingle?: unknown }).maybeSingle !== "function") {
+      return true;
+    }
+    const res = await query.maybeSingle();
+    if (!res || res.error) {
+      return true;
+    }
+    return Boolean(res.data);
+  } catch {
+    return true;
+  }
+}
+
+function deleteJobTmpFiles(runDir: string): void {
+  if (fs.existsSync(runDir)) {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
+}
+
+async function handleDeletedJob(
+  supabase: SupabaseClient,
+  jobId: string,
+  lectureId: string,
+  runDir: string
+): Promise<null> {
+  const noticeMsg = `[NOTICE] Job ${jobId} row disappeared (deleted by user); stopping job cleanly and deleting temporary files.`;
+  console.warn(`[Job ${jobId}] ${noticeMsg}`);
+  try {
+    await recordJobEvent(supabase, jobId, lectureId, "stopped", noticeMsg, "notice");
+  } catch {
+    // Ignore errors recording notice when job/lecture rows were deleted
+  }
+  deleteJobTmpFiles(runDir);
+  return null;
+}
 
 export interface JobRow {
   id: string;
@@ -124,10 +167,6 @@ async function downloadFromStorage(
   return destPath;
 }
 
-function isMediaExtension(filePath: string): boolean {
-  return SUPPORTED_AUDIO_VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
-}
-
 export async function processJob(
   supabase: SupabaseClient,
   job: JobRow,
@@ -137,7 +176,8 @@ export async function processJob(
     llm?: OpenRouterClient;
     healthMap?: Map<string, ModelHealthRecord>;
   }
-): Promise<PipelineOutput> {
+): Promise<PipelineOutput | null> {
+  const runDir = path.join(settings.workDir, job.lecture_id);
   const { data: lectureData, error: lectureErr } = await supabase
     .from("lectures")
     .select("*")
@@ -145,6 +185,9 @@ export async function processJob(
     .single();
 
   if (lectureErr || !lectureData) {
+    if (!(await jobRowExists(supabase, job.id))) {
+      return await handleDeletedJob(supabase, job.id, job.lecture_id, runDir);
+    }
     throw new Error(`Lecture ${job.lecture_id} not found: ${lectureErr?.message}`);
   }
   const lecture = lectureData as LectureRow;
@@ -162,8 +205,19 @@ export async function processJob(
       ? failedStepRaw
       : undefined;
 
-  const runDir = path.join(settings.workDir, lecture.id);
   const ckpt = new SupabaseCheckpointStore(supabase, lecture.id, runDir);
+
+  let jobDeleted = false;
+  const assertJobExists = async (): Promise<void> => {
+    if (jobDeleted) {
+      throw new JobDeletedError(job.id);
+    }
+    const exists = await jobRowExists(supabase, job.id);
+    if (!exists) {
+      jobDeleted = true;
+      throw new JobDeletedError(job.id);
+    }
+  };
 
   const pipelineOpts: PipelineOptions = {
     runId: lecture.id,
@@ -181,6 +235,7 @@ export async function processJob(
   };
 
   const onStepTiming = async (timing: StepTiming) => {
+    await assertJobExists();
     await recordJobEvent(
       supabase,
       job.id,
@@ -193,14 +248,27 @@ export async function processJob(
   };
 
   const onProgress = (msg: string) => {
+    if (jobDeleted) {
+      throw new JobDeletedError(job.id);
+    }
     console.log(`[Job ${job.id}] ${msg}`);
     const level = msg.startsWith("[NOTICE]") ? "notice" : "info";
     const { step, pct } = inferStepProgress(msg);
     void recordJobEvent(supabase, job.id, lecture.id, step, msg, level);
     if (pct !== undefined) {
-      void updateJobStatus(supabase, job.id, { current_step: step, progress_pct: pct });
+      void (async () => {
+        if (!(await jobRowExists(supabase, job.id))) {
+          jobDeleted = true;
+          return;
+        }
+        await updateJobStatus(supabase, job.id, { current_step: step, progress_pct: pct });
+      })();
     }
   };
+
+  if (!(await jobRowExists(supabase, job.id))) {
+    return await handleDeletedJob(supabase, job.id, lecture.id, runDir);
+  }
 
   await updateJobStatus(supabase, job.id, {
     status: "running",
@@ -243,6 +311,7 @@ export async function processJob(
   );
 
   const onPieceSaved = async (pieceSegments: TranscriptSegment[], pieceIndex: number) => {
+    await assertJobExists();
     const batch = pieceSegments.map((s, localIdx) => ({
       lecture_id: lecture.id,
       segment_index: pieceIndex * 1000 + localIdx,
@@ -266,6 +335,7 @@ export async function processJob(
   };
 
   const onQuotaPause = async ({ resumeAt, reason }: { resumeAt: Date; reason: string }) => {
+    await assertJobExists();
     const etaHHMM = formatEtaHHMM(resumeAt);
     const resumeIso = resumeAt.toISOString();
     const message = `Waiting for quota, resumes at ${etaHHMM} (${reason}).`;
@@ -281,6 +351,7 @@ export async function processJob(
   };
 
   const onQuotaResume = async () => {
+    await assertJobExists();
     await updateJobStatus(supabase, job.id, {
       status: "running",
       current_step: "resuming_transcription",
@@ -349,99 +420,96 @@ export async function processJob(
     onPieceSaved,
   };
 
+  const onRouted = async (routed: { detectedType: string; chosenRoute: string }) => {
+    await assertJobExists();
+    await recordJobEvent(
+      supabase,
+      job.id,
+      lecture.id,
+      "input_routed",
+      `Detected input type '${routed.detectedType}'; routed via '${routed.chosenRoute}'.`,
+      "info",
+      {
+        input_type: lecture.input_type,
+        detected_type: routed.detectedType,
+        chosen_route: routed.chosenRoute,
+      }
+    );
+  };
+
   try {
-    let output: PipelineOutput;
+    let routedInput: {
+      sourceUrl?: string | null;
+      filePath?: string | null;
+      rawText?: string | null;
+    };
+
     if (lecture.input_type === "url") {
       if (!lecture.source_url) throw new Error("Lecture input_type is 'url' but source_url is empty.");
-      output = await runUrlPipeline(lecture.source_url, {
-        settings,
-        options: pipelineOpts,
-        ...sharedPipelineCallbacks,
-        ...quotaCallbacks,
-      });
+      routedInput = { sourceUrl: lecture.source_url };
     } else if (lecture.input_type === "upload" || lecture.input_type === "document") {
       const bucketPath = lecture.storage_path || lecture.media_path;
       if (!bucketPath) {
         throw new Error(`Lecture input_type is '${lecture.input_type}' but storage_path is empty.`);
       }
-      const hasSavedTranscript =
+      const hasSavedCheckpoint =
         (await ckpt.exists("transcript.json")) ||
+        (await ckpt.exists("source.txt")) ||
         (Boolean(resumeFromStep) && existingSegments.length > 0);
-      if (hasSavedTranscript && isMediaExtension(bucketPath)) {
-        output = await runAudioPipeline("", {
-          settings,
-          options: pipelineOpts,
-          ...sharedPipelineCallbacks,
-          ...quotaCallbacks,
-        });
+      if (hasSavedCheckpoint) {
+        routedInput = { filePath: bucketPath };
       } else {
         const inputDir = path.join(runDir, "input");
         const localDownloaded = path.join(inputDir, path.basename(bucketPath));
         const filePath = fs.existsSync(localDownloaded)
           ? localDownloaded
           : await downloadFromStorage(supabase, settings.supabaseBucket, bucketPath, inputDir);
-
-        if (isMediaExtension(filePath)) {
-          output = await runAudioPipeline(filePath, {
-            settings,
-            options: pipelineOpts,
-            ...sharedPipelineCallbacks,
-            ...quotaCallbacks,
-          });
-        } else {
-          output = await runDocumentPipeline(filePath, {
-            settings,
-            options: pipelineOpts,
-            ...sharedPipelineCallbacks,
-          });
-        }
+        routedInput = { filePath };
       }
     } else if (lecture.input_type === "local_path") {
       if (!lecture.local_path) {
         throw new Error("Lecture input_type is 'local_path' but local_path is empty.");
       }
-      const hasSavedTranscript =
-        (await ckpt.exists("transcript.json")) ||
-        (Boolean(resumeFromStep) && existingSegments.length > 0);
-      if (hasSavedTranscript && isMediaExtension(lecture.local_path)) {
-        output = await runAudioPipeline("", {
-          settings,
-          options: pipelineOpts,
-          ...sharedPipelineCallbacks,
-          ...quotaCallbacks,
-        });
-      } else {
-        if (!fs.existsSync(lecture.local_path)) {
-          throw new Error(`Local file does not exist on worker PC: ${lecture.local_path}`);
-        }
-        if (isMediaExtension(lecture.local_path)) {
-          output = await runAudioPipeline(lecture.local_path, {
-            settings,
-            options: pipelineOpts,
-            ...sharedPipelineCallbacks,
-            ...quotaCallbacks,
-          });
-        } else {
-          output = await runDocumentPipeline(lecture.local_path, {
-            settings,
-            options: pipelineOpts,
-            ...sharedPipelineCallbacks,
-          });
-        }
-      }
+      routedInput = { filePath: lecture.local_path };
     } else if (lecture.input_type === "text") {
       if (!lecture.raw_text?.trim()) {
         throw new Error("Lecture input_type is 'text' but raw_text is empty.");
       }
-      output = await runTextPipeline(lecture.raw_text, {
-        sourceKind: "transcript",
-        settings,
-        options: pipelineOpts,
-        ...sharedPipelineCallbacks,
-      });
+      routedInput = { rawText: lecture.raw_text };
     } else {
       throw new Error(`Unsupported input_type: ${String(lecture.input_type)}`);
     }
+
+    let checkingJob = false;
+    const watchTimer = setInterval(() => {
+      if (jobDeleted || checkingJob) return;
+      checkingJob = true;
+      void jobRowExists(supabase, job.id)
+        .then((exists) => {
+          if (!exists) {
+            jobDeleted = true;
+          }
+        })
+        .finally(() => {
+          checkingJob = false;
+        });
+    }, JOB_EXISTS_POLL_INTERVAL_MS);
+    watchTimer.unref?.();
+
+    let output: PipelineOutput;
+    try {
+      output = await runRoutedPipeline(routedInput, {
+        settings,
+        options: pipelineOpts,
+        onRouted,
+        ...sharedPipelineCallbacks,
+        ...quotaCallbacks,
+      });
+    } finally {
+      clearInterval(watchTimer);
+    }
+
+    await assertJobExists();
 
     await updateJobStatus(supabase, job.id, { current_step: "saving_results", progress_pct: 96 });
 
@@ -558,6 +626,8 @@ export async function processJob(
       return output;
     }
 
+    await assertJobExists();
+
     await updateJobStatus(supabase, job.id, {
       status: "completed",
       current_step: "completed",
@@ -569,13 +639,14 @@ export async function processJob(
 
     if (settings.mediaRetention === "delete") {
       await deleteCompletedLectureBucketFile(supabase, settings.supabaseBucket, lecture);
-      if (fs.existsSync(runDir)) {
-        fs.rmSync(runDir, { recursive: true, force: true });
-      }
+      deleteJobTmpFiles(runDir);
     }
 
     return output;
   } catch (err) {
+    if (err instanceof JobDeletedError || jobDeleted || !(await jobRowExists(supabase, job.id))) {
+      return await handleDeletedJob(supabase, job.id, lecture.id, runDir);
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error("FULL ERROR:", err, "\nCAUSE:", (err as any)?.cause);
     console.error(`[Job ${job.id}] Failed: ${errMsg}`);

@@ -73,10 +73,93 @@ function extractLabelFromBlock(blockText: string, fallback: string): string {
   return fallback;
 }
 
+function splitTextToMaxWords(text: string, maxWords: number, targetWords: number): string[] {
+  if (wordCount(text) <= maxWords) return [text];
+
+  const pieces: string[] = [];
+  const sentences = text.split(/(?<=[.!?।])\s+/).filter(Boolean);
+  let curr: string[] = [];
+  let currWc = 0;
+
+  const pushWordSlices = (longSentence: string) => {
+    const words = longSentence.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < words.length; i += targetWords) {
+      const slice = words.slice(i, Math.min(i + maxWords, i + targetWords)).join(" ");
+      if (slice) pieces.push(slice);
+    }
+  };
+
+  for (const sent of sentences) {
+    const swc = wordCount(sent);
+    if (swc > maxWords) {
+      if (curr.length > 0) {
+        pieces.push(curr.join(" "));
+        curr = [];
+        currWc = 0;
+      }
+      pushWordSlices(sent);
+      continue;
+    }
+    if (curr.length > 0 && currWc + swc > Math.min(maxWords, targetWords)) {
+      pieces.push(curr.join(" "));
+      curr = [sent];
+      currWc = swc;
+    } else {
+      curr.push(sent);
+      currWc += swc;
+    }
+  }
+  if (curr.length > 0) {
+    pieces.push(curr.join(" "));
+  }
+  return pieces;
+}
+
+function splitOversizedBlock(block: RawBlock, maxWords: number, targetWords: number): RawBlock[] {
+  if (wordCount(block.text) <= maxWords) return [block];
+  const lines = block.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const subParts: string[] = [];
+  let currLines: string[] = [];
+  let currWc = 0;
+
+  for (const line of lines) {
+    const lwc = wordCount(line);
+    if (lwc > maxWords) {
+      if (currLines.length > 0) {
+        subParts.push(currLines.join("\n"));
+        currLines = [];
+        currWc = 0;
+      }
+      subParts.push(...splitTextToMaxWords(line, maxWords, targetWords));
+      continue;
+    }
+    if (currLines.length > 0 && currWc + lwc > Math.min(maxWords, targetWords)) {
+      subParts.push(currLines.join("\n"));
+      currLines = [line];
+      currWc = lwc;
+    } else {
+      currLines.push(line);
+      currWc += lwc;
+    }
+  }
+  if (currLines.length > 0) {
+    subParts.push(currLines.join("\n"));
+  }
+
+  return subParts.map((part) => ({
+    startSec: block.startSec,
+    endSec: block.endSec,
+    text: part,
+  }));
+}
+
 function packBlocksIntoChunks(
-  blocks: RawBlock[],
+  rawBlocks: RawBlock[],
   opts: { minWords: number; targetWords: number; maxWords: number; useTimestamps: boolean }
 ): TextChunk[] {
+  const blocks = rawBlocks.flatMap((b) =>
+    splitOversizedBlock(b, opts.maxWords, Math.min(opts.maxWords, opts.targetWords))
+  );
   const chunks: TextChunk[] = [];
   let bufBlocks: RawBlock[] = [];
   let bufWords = 0;
@@ -84,6 +167,10 @@ function packBlocksIntoChunks(
   const flush = () => {
     if (bufBlocks.length === 0) return;
     const combined = bufBlocks.map((b) => b.text).join("\n\n");
+    const wc = wordCount(combined);
+    if (wc > opts.maxWords) {
+      throw new Error(`Chunk ${chunks.length} exceeded maxWords (${wc} > ${opts.maxWords}).`);
+    }
     const startSec = bufBlocks[0].startSec;
     const endSec = bufBlocks[bufBlocks.length - 1].endSec;
     const partNum = chunks.length + 1;
@@ -100,7 +187,7 @@ function packBlocksIntoChunks(
       endSec,
       startLabel,
       endLabel,
-      wordCount: wordCount(combined),
+      wordCount: wc,
       text: combined,
     });
     bufBlocks = [];
@@ -146,15 +233,25 @@ export function chunkPlainText(
   const targetWords = options?.targetWords ?? 2200;
   const minWords = options?.minWords ?? 1500;
 
-  let rawParagraphs = cleaned
-    .split(/\n\s*\n+/)
-    .map((p) => p.trim())
+  // Split on page/slide markers and Markdown headings first, then paragraphs
+  const sectionParts = cleaned
+    .split(/(?=\[(?:Page|Slide)\s+\d+\])|(?=^#{1,6}\s+)/m)
+    .map((s) => s.trim())
     .filter(Boolean);
-  if (rawParagraphs.length === 1) {
-    rawParagraphs = cleaned
-      .split(/\r?\n/)
-      .map((l) => l.trim())
+
+  const rawParagraphs: string[] = [];
+  for (const part of sectionParts) {
+    let paras = part
+      .split(/\n\s*\n+/)
+      .map((p) => p.trim())
       .filter(Boolean);
+    if (paras.length === 1 && wordCount(paras[0]) > maxWords) {
+      paras = part
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    }
+    rawParagraphs.push(...paras);
   }
 
   const blocks: RawBlock[] = [];
@@ -162,22 +259,8 @@ export function chunkPlainText(
     if (wordCount(para) <= maxWords) {
       blocks.push({ startSec: idx, endSec: idx, text: para });
     } else {
-      const sentences = para.split(/(?<=[.!?।])\s+/);
-      let curr: string[] = [];
-      let currWc = 0;
-      for (const sent of sentences) {
-        const swc = wordCount(sent);
-        if (curr.length > 0 && currWc + swc > targetWords) {
-          blocks.push({ startSec: idx, endSec: idx, text: curr.join(" ") });
-          curr = [sent];
-          currWc = swc;
-        } else {
-          curr.push(sent);
-          currWc += swc;
-        }
-      }
-      if (curr.length > 0) {
-        blocks.push({ startSec: idx, endSec: idx, text: curr.join(" ") });
+      for (const piece of splitTextToMaxWords(para, maxWords, targetWords)) {
+        blocks.push({ startSec: idx, endSec: idx, text: piece });
       }
     }
   });

@@ -208,8 +208,8 @@ function createFakeSupabase() {
 }
 
 describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
-  it("(a) treats empty/whitespace content as failure, never uses reasoning, doubles max_tokens on length, and falls back to Groq", async () => {
-    const orCreate = vi.fn().mockResolvedValue({
+  it("(a) treats empty/whitespace content as failure, never uses reasoning, switches model on finish_reason='length' without retrying same model, and falls back from Groq to OpenRouter", async () => {
+    const groqCreate = vi.fn().mockResolvedValue({
       choices: [
         {
           finish_reason: "stop",
@@ -220,8 +220,8 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
         },
       ],
     });
-    const groqCreate = vi.fn().mockResolvedValue({
-      choices: [{ finish_reason: "stop", message: { content: "Groq fallback answer" } }],
+    const orCreate = vi.fn().mockResolvedValue({
+      choices: [{ finish_reason: "stop", message: { content: "OpenRouter fallback answer" } }],
     });
 
     const client = new OpenRouterClient({
@@ -229,7 +229,8 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
       primaryModel: "nvidia/nemotron-free",
       fallbackModel: "openrouter/backup",
       groqApiKey: "groq-key",
-      groqModel: "llama-3.3-70b-versatile",
+      groqModel: "openai/gpt-oss-120b",
+      groqFallbackModel: "",
       minIntervalMs: 0,
       maxRetries: 3,
       sleepFn: async () => {},
@@ -238,45 +239,46 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
     });
 
     const answer = await client.complete([{ role: "user", content: "Explain matter" }]);
-    expect(answer).toBe("Groq fallback answer");
-    expect(orCreate).toHaveBeenCalledTimes(3);
-    expect(groqCreate).toHaveBeenCalledTimes(1);
-    expect(client.events.at(-1)?.provider).toBe("groq");
+    expect(answer).toBe("OpenRouter fallback answer");
+    expect(groqCreate).toHaveBeenCalledTimes(3);
+    expect(orCreate).toHaveBeenCalledTimes(1);
+    expect(client.events.at(-1)?.provider).toBe("openrouter");
 
-    // Verify finish_reason="length" with empty content retries ONCE with doubled max_tokens (4000 -> 8000)
-    const lengthCreate = vi
-      .fn()
-      .mockResolvedValueOnce({
-        choices: [
-          {
-            finish_reason: "length",
-            message: { content: "", reasoning: "Spent all tokens thinking" },
-          },
-        ],
-      })
-      .mockResolvedValueOnce({
-        choices: [{ finish_reason: "stop", message: { content: "Recovered with 8000 tokens" } }],
-      });
+    // Verify finish_reason="length" with empty content does NOT retry the same model; switches to next model immediately
+    const lengthGroqCreate = vi.fn().mockResolvedValueOnce({
+      choices: [
+        {
+          finish_reason: "length",
+          message: { content: "", reasoning: "Spent all tokens thinking" },
+        },
+      ],
+    });
+    const nextOrCreate = vi.fn().mockResolvedValueOnce({
+      choices: [{ finish_reason: "stop", message: { content: "Recovered on next model" } }],
+    });
 
     const lengthClient = new OpenRouterClient({
       apiKey: "or-key",
       primaryModel: "nvidia/nemotron-free",
+      groqApiKey: "groq-key",
+      groqModel: "openai/gpt-oss-120b",
+      groqFallbackModel: "",
       minIntervalMs: 0,
-      maxRetries: 1,
+      maxRetries: 3,
       sleepFn: async () => {},
-      openrouterClient: { chat: { completions: { create: lengthCreate } } } as unknown as OpenAI,
+      groqClient: { chat: { completions: { create: lengthGroqCreate } } } as unknown as Groq,
+      openrouterClient: { chat: { completions: { create: nextOrCreate } } } as unknown as OpenAI,
     });
 
-    const doubledRes = await lengthClient.complete([{ role: "user", content: "Summarize" }]);
-    expect(doubledRes).toBe("Recovered with 8000 tokens");
-    expect(lengthCreate).toHaveBeenCalledTimes(2);
-    expect(lengthCreate.mock.calls[0][0].max_tokens).toBe(4000);
-    expect(lengthCreate.mock.calls[1][0].max_tokens).toBe(8000);
+    const switchedRes = await lengthClient.complete([{ role: "user", content: "Summarize" }]);
+    expect(switchedRes).toBe("Recovered on next model");
+    expect(lengthGroqCreate).toHaveBeenCalledTimes(1);
+    expect(nextOrCreate).toHaveBeenCalledTimes(1);
   });
 
   it("(b) opens circuit breaker after 3 failures and recovers after 10 minutes", async () => {
     let now = 1_700_000_000_000;
-    const orCreate = vi
+    const groqCreate = vi
       .fn()
       .mockResolvedValueOnce({ choices: [{ finish_reason: "stop", message: { content: "" } }] })
       .mockResolvedValueOnce({ choices: [{ finish_reason: "stop", message: { content: "" } }] })
@@ -285,15 +287,16 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
         choices: [{ finish_reason: "stop", message: { content: "Recovered primary" } }],
       });
 
-    const groqCreate = vi.fn().mockResolvedValue({
-      choices: [{ finish_reason: "stop", message: { content: "Groq healthy response" } }],
+    const orCreate = vi.fn().mockResolvedValue({
+      choices: [{ finish_reason: "stop", message: { content: "OpenRouter healthy response" } }],
     });
 
     const client = new OpenRouterClient({
       apiKey: "or-key",
       primaryModel: "nvidia/nemotron-free",
       groqApiKey: "groq-key",
-      groqModel: "llama-3.3-70b-versatile",
+      groqModel: "openai/gpt-oss-120b",
+      groqFallbackModel: "",
       minIntervalMs: 0,
       maxRetries: 3,
       nowFn: () => now,
@@ -302,25 +305,25 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
       groqClient: { chat: { completions: { create: groqCreate } } } as unknown as Groq,
     });
 
-    // Call 1: OpenRouter fails 3 times -> circuit opens, switches to Groq
+    // Call 1: Groq fails 3 times -> circuit opens, switches to OpenRouter
     const r1 = await client.complete([{ role: "user", content: "Q1" }]);
-    expect(r1).toBe("Groq healthy response");
-    expect(orCreate).toHaveBeenCalledTimes(3);
-    expect(client.getHealthSummary().find((m) => m.provider === "openrouter")?.healthy).toBe(false);
+    expect(r1).toBe("OpenRouter healthy response");
+    expect(groqCreate).toHaveBeenCalledTimes(3);
+    expect(client.getHealthSummary().find((m) => m.provider === "groq")?.healthy).toBe(false);
 
-    // Call 2 (within 10 minutes): OpenRouter must NOT be called at all
+    // Call 2 (within 10 minutes): Groq must NOT be called at all
     now += 5 * 60 * 1000;
     const r2 = await client.complete([{ role: "user", content: "Q2" }]);
-    expect(r2).toBe("Groq healthy response");
-    expect(orCreate).toHaveBeenCalledTimes(3);
-    expect(groqCreate).toHaveBeenCalledTimes(2);
+    expect(r2).toBe("OpenRouter healthy response");
+    expect(groqCreate).toHaveBeenCalledTimes(3);
+    expect(orCreate).toHaveBeenCalledTimes(2);
 
-    // Call 3 (after 10 minutes): circuit recovers and tries OpenRouter again
+    // Call 3 (after 10 minutes): circuit recovers and tries Groq again
     now += CIRCUIT_BREAKER_COOLDOWN_MS + 1;
     const r3 = await client.complete([{ role: "user", content: "Q3" }]);
     expect(r3).toBe("Recovered primary");
-    expect(orCreate).toHaveBeenCalledTimes(4);
-    expect(client.getHealthSummary().find((m) => m.provider === "openrouter")?.healthy).toBe(true);
+    expect(groqCreate).toHaveBeenCalledTimes(4);
+    expect(client.getHealthSummary().find((m) => m.provider === "groq")?.healthy).toBe(true);
   });
 
   it("(c) caps retries at 3 per call with (1s, 3s, 8s) backoff and waits on Groq 429 without failing", async () => {
@@ -441,10 +444,10 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
   });
 
   it("health check picks first healthy model at job start", async () => {
-    const orCreate = vi.fn().mockResolvedValue({
+    const groqCreate = vi.fn().mockResolvedValue({
       choices: [{ finish_reason: "stop", message: { content: "" } }],
     });
-    const groqCreate = vi.fn().mockResolvedValue({
+    const orCreate = vi.fn().mockResolvedValue({
       choices: [{ finish_reason: "stop", message: { content: "OK" } }],
     });
 
@@ -452,7 +455,8 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
       apiKey: "or-key",
       primaryModel: "nvidia/nemotron-free",
       groqApiKey: "groq-key",
-      groqModel: "llama-3.3-70b-versatile",
+      groqModel: "openai/gpt-oss-120b",
+      groqFallbackModel: "",
       minIntervalMs: 0,
       sleepFn: async () => {},
       openrouterClient: { chat: { completions: { create: orCreate } } } as unknown as OpenAI,
@@ -460,8 +464,8 @@ describe("LLM reliability, fallback, retry cap, and circuit breaker", () => {
     });
 
     const selected = await client.checkHealthAndSelectPrimary();
-    expect(selected?.key).toBe("groq:llama-3.3-70b-versatile");
-    expect(client.getSelectedPrimaryKey()).toBe("groq:llama-3.3-70b-versatile");
+    expect(selected?.key).toBe("openrouter:nvidia/nemotron-free");
+    expect(client.getSelectedPrimaryKey()).toBe("openrouter:nvidia/nemotron-free");
   });
 });
 
@@ -586,12 +590,11 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
         allSegments: longTranscript.segments,
       });
 
+      const complete = vi
+        .fn()
+        .mockResolvedValueOnce("## Quantum (00:00:00)\n\n- Detailed study note content.");
       const completeJson = vi
         .fn()
-        .mockResolvedValueOnce({
-          topics_covered: ["Quantum"],
-          markdown_notes: "## Quantum (00:00:00)\n\n- Detailed study note content.",
-        })
         .mockResolvedValueOnce({
           terms: [{ term: "Quantum", definition: "Discrete energy.", location: "00:00:00" }],
         })
@@ -628,6 +631,7 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
         });
 
       const fakeLlm = {
+        complete,
         completeJson,
         getHealthSummary: () => [],
       } as unknown as OpenRouterClient;
@@ -641,8 +645,9 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
 
       expect(out.verification?.status).toBe("skipped");
       expect(out.verification?.summary).toContain("60 minutes");
-      // 1 chunk + 1 glossary + 1 practice + 1 quiz = 4 calls (0 verification calls)
-      expect(completeJson).toHaveBeenCalledTimes(4);
+      // 1 chunk complete + 3 completeJson (glossary + practice + quiz), 0 verification calls
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(completeJson).toHaveBeenCalledTimes(3);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -655,16 +660,19 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
       const lectureId = "lec-partial-1";
       const jobId = "job-partial-1";
 
+      const wavPath = path.join(tmpDir, "audio.wav");
+      fs.writeFileSync(wavPath, "RIFF\x00\x00\x00\x00WAVEfmt ");
+
       db.lectures.set(lectureId, {
         id: lectureId,
         title: "Partial Retry Lecture",
         subject: "Physics",
         language: "mixed",
         script_preference: "mixed",
-        input_type: "upload",
+        input_type: "local_path",
         source_url: null,
-        storage_path: "uploads/lec-partial-1/audio.wav",
-        local_path: null,
+        storage_path: null,
+        local_path: wavPath,
         raw_text: null,
         technical_terms: ["entropy"],
         reference_url: null,
@@ -727,12 +735,11 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
 
       // Run 1: notes & glossary succeed, practice questions / quiz fails -> partial at "quiz"
       const run1Llm = {
+        complete: vi
+          .fn()
+          .mockResolvedValueOnce("## Entropy (00:00:00)\n\n- Entropy measures disorder in a system."),
         completeJson: vi
           .fn()
-          .mockResolvedValueOnce({
-            topics_covered: ["Entropy"],
-            markdown_notes: "## Entropy (00:00:00)\n\n- Entropy measures disorder in a system.",
-          })
           .mockResolvedValueOnce({
             terms: [{ term: "Entropy", definition: "Measure of disorder.", location: "00:00:00" }],
           })

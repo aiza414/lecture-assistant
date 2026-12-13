@@ -21,8 +21,8 @@ import {
   classifyAndCorrectTranscriptWindows,
   extractLectureTermHints,
 } from "./contextAdapt.js";
-import { extractTextFromDocument } from "./documents.js";
-import { resolveUrlInput, type VideoExtractor } from "./inputRouter.js";
+import { extractTextFromDocument, type DocumentKind } from "./documents.js";
+import { resolveUrlInput, routeInput, type RoutedInput, type VideoExtractor } from "./inputRouter.js";
 import {
   OpenRouterClient,
   type ModelHealthRecord,
@@ -293,6 +293,34 @@ async function runLlmStages(params: {
       sourceText,
       termHints,
       notes: null,
+      practiceQuestions: null,
+      quiz: null,
+      verification: null,
+      notices,
+      transcript,
+      partial: true,
+      failedStep: "notes",
+      failureReason,
+      stepTimings,
+      modelHealth: getHealth(),
+    };
+  }
+
+  if (notes.failedChunkIndices && notes.failedChunkIndices.length > 0) {
+    const failedCount = notes.failedChunkIndices.length;
+    const totalCount = notes.chunkRecords.length;
+    const hasAnySuccess = notes.chunkRecords.some((c) => !c.failed);
+    const failureReason = `${failedCount} of ${totalCount} note chunk(s) failed (chunk(s): ${notes.failedChunkIndices
+      .map((i) => i + 1)
+      .join(", ")}).`;
+    onProgress?.(`[NOTICE] Step 'notes' partially failed (${failureReason}); saving partial progress.`);
+    return {
+      runId,
+      runDir: ckpt.runDir,
+      sourceKind,
+      sourceText,
+      termHints,
+      notes: hasAnySuccess ? notes : null,
       practiceQuestions: null,
       quiz: null,
       verification: null,
@@ -837,7 +865,7 @@ export async function runUrlPipeline(
   const runDir = path.join(settings.workDir, runId);
   const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
 
-  // If resuming an audio job after transcript is already saved, bypass URL re-download
+  // If resuming a job whose transcript or extracted text is already saved, bypass URL re-download
   if (options.resumeFromStep) {
     const cachedTranscript = await ckpt.loadJson<TranscriptResult>("transcript.json");
     if (cachedTranscript || (params?.existingSegments?.length ?? 0) > 0) {
@@ -854,6 +882,21 @@ export async function runUrlPipeline(
         onQuotaPause: params?.onQuotaPause,
         onQuotaResume: params?.onQuotaResume,
         onPieceSaved: params?.onPieceSaved,
+        llm: params?.llm,
+        healthMap: params?.healthMap,
+      });
+    }
+    const cachedSourceText = await ckpt.loadText("source.txt");
+    if (cachedSourceText) {
+      return runTextPipeline(cachedSourceText, {
+        sourceKind: (await ckpt.loadText("source_kind.txt"))?.trim() || "article",
+        settings,
+        options: { ...options, runId },
+        onProgress: params?.onProgress,
+        onStepTiming: params?.onStepTiming,
+        checkpoint: ckpt,
+        existingNotes: params?.existingNotes,
+        existingQuiz: params?.existingQuiz,
         llm: params?.llm,
         healthMap: params?.healthMap,
       });
@@ -888,8 +931,24 @@ export async function runUrlPipeline(
     });
   }
 
+  if (resolved.kind === "document_file") {
+    return runDocumentPipeline(resolved.filePath, {
+      forceKind: resolved.docKind,
+      settings,
+      options: { ...options, runId },
+      onProgress: params?.onProgress,
+      onStepTiming: params?.onStepTiming,
+      checkpoint: ckpt,
+      existingNotes: params?.existingNotes,
+      existingQuiz: params?.existingQuiz,
+      llm: params?.llm,
+      healthMap: params?.healthMap,
+    });
+  }
+
+  await ckpt.saveText("source_kind.txt", resolved.detectedType === "html" ? "article" : "txt");
   return runTextPipeline(resolved.text, {
-    sourceKind: "article",
+    sourceKind: resolved.detectedType === "html" ? "article" : "txt",
     settings,
     options: { ...options, runId },
     onProgress: params?.onProgress,
@@ -905,6 +964,7 @@ export async function runUrlPipeline(
 export async function runDocumentPipeline(
   docPath: string,
   params?: {
+    forceKind?: DocumentKind;
     settings?: WorkerSettings;
     options?: PipelineOptions;
     onProgress?: (msg: string) => void;
@@ -916,18 +976,182 @@ export async function runDocumentPipeline(
     healthMap?: Map<string, ModelHealthRecord>;
   }
 ): Promise<PipelineOutput> {
+  const settings = params?.settings ?? loadSettings();
+  const options = params?.options ?? {};
+  const runId = options.runId ?? crypto.randomBytes(6).toString("hex");
+  const runDir = path.join(settings.workDir, runId);
+  const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
+
+  if (options.resumeFromStep) {
+    const cachedText = await ckpt.loadText("source.txt");
+    if (cachedText) {
+      const cachedKind = (await ckpt.loadText("source_kind.txt"))?.trim() || "pdf";
+      return runTextPipeline(cachedText, {
+        sourceKind: cachedKind,
+        settings,
+        options: { ...options, runId },
+        onProgress: params?.onProgress,
+        onStepTiming: params?.onStepTiming,
+        checkpoint: ckpt,
+        existingNotes: params?.existingNotes,
+        existingQuiz: params?.existingQuiz,
+        llm: params?.llm,
+        healthMap: params?.healthMap,
+      });
+    }
+  }
+
   params?.onProgress?.(`Extracting text from document: ${path.basename(docPath)}`);
-  const extracted = await extractTextFromDocument(docPath);
+  const extracted = await extractTextFromDocument(docPath, { forceKind: params?.forceKind });
+  await ckpt.saveText("source_kind.txt", extracted.kind);
   return runTextPipeline(extracted.text, {
     sourceKind: extracted.kind,
-    settings: params?.settings,
-    options: params?.options,
+    settings,
+    options: { ...options, runId },
     onProgress: params?.onProgress,
     onStepTiming: params?.onStepTiming,
-    checkpoint: params?.checkpoint,
+    checkpoint: ckpt,
     existingNotes: params?.existingNotes,
     existingQuiz: params?.existingQuiz,
     llm: params?.llm,
     healthMap: params?.healthMap,
   });
+}
+
+/**
+ * ONE unified pipeline entry point using the content-based input router.
+ */
+export async function runRoutedPipeline(
+  input: {
+    sourceUrl?: string | null;
+    filePath?: string | null;
+    rawText?: string | null;
+    mimeType?: string;
+    originalName?: string;
+  },
+  params?: {
+    settings?: WorkerSettings;
+    options?: PipelineOptions;
+    onProgress?: (msg: string) => void;
+    onStepTiming?: (timing: StepTiming) => Promise<void> | void;
+    onRouted?: (routed: { detectedType: string; chosenRoute: string }) => Promise<void> | void;
+    checkpoint?: CheckpointAdapter;
+    videoExtractor?: VideoExtractor;
+    existingSegments?: TranscriptSegment[];
+    existingNotes?: NotesBundle | null;
+    existingQuiz?: { practiceQuestions: PracticeQuestionsPayload; quiz: QuizPayload } | null;
+    quotaTracker?: GroqQuotaTracker;
+    onQuotaPause?: (info: QuotaPauseInfo) => Promise<void> | void;
+    onQuotaResume?: () => Promise<void> | void;
+    onPieceSaved?: (segments: TranscriptSegment[], pieceIndex: number) => Promise<void> | void;
+    llm?: OpenRouterClient;
+    healthMap?: Map<string, ModelHealthRecord>;
+  }
+): Promise<PipelineOutput> {
+  const settings = params?.settings ?? loadSettings();
+  const options = { ...(params?.options ?? {}) };
+  const runId = options.runId ?? crypto.randomBytes(6).toString("hex");
+  const runDir = path.join(settings.workDir, runId);
+  const ckpt = params?.checkpoint ?? new FileCheckpointStore(runDir);
+  const routingTimings: StepTiming[] = [];
+
+  if (options.resumeFromStep) {
+    const cachedTranscript = await ckpt.loadJson<TranscriptResult>("transcript.json");
+    if (cachedTranscript || (params?.existingSegments?.length ?? 0) > 0) {
+      await params?.onRouted?.({ detectedType: "media", chosenRoute: "media" });
+      return runAudioPipeline("", {
+        settings,
+        options: { ...options, runId },
+        onProgress: params?.onProgress,
+        onStepTiming: params?.onStepTiming,
+        checkpoint: ckpt,
+        existingSegments: params?.existingSegments,
+        existingNotes: params?.existingNotes,
+        existingQuiz: params?.existingQuiz,
+        quotaTracker: params?.quotaTracker,
+        onQuotaPause: params?.onQuotaPause,
+        onQuotaResume: params?.onQuotaResume,
+        onPieceSaved: params?.onPieceSaved,
+        llm: params?.llm,
+        healthMap: params?.healthMap,
+      });
+    }
+    const cachedText = await ckpt.loadText("source.txt");
+    if (cachedText) {
+      const cachedKind = (await ckpt.loadText("source_kind.txt"))?.trim() || "text";
+      await params?.onRouted?.({ detectedType: cachedKind, chosenRoute: "text" });
+      return runTextPipeline(cachedText, {
+        sourceKind: cachedKind,
+        settings,
+        options: { ...options, runId },
+        onProgress: params?.onProgress,
+        onStepTiming: params?.onStepTiming,
+        checkpoint: ckpt,
+        existingNotes: params?.existingNotes,
+        existingQuiz: params?.existingQuiz,
+        llm: params?.llm,
+        healthMap: params?.healthMap,
+      });
+    }
+  }
+
+  const routed: RoutedInput = await runTimedStep(
+    "input_routing",
+    routingTimings,
+    params?.onStepTiming,
+    async () => {
+      const res = await routeInput(input, ckpt.runDir, {
+        videoExtractor: params?.videoExtractor,
+      });
+      return { value: res, status: "completed" };
+    }
+  );
+
+  await params?.onRouted?.({
+    detectedType: routed.detectedType,
+    chosenRoute: routed.chosenRoute,
+  });
+
+  if (!options.title && routed.suggestedTitle) {
+    options.title = routed.suggestedTitle;
+  }
+
+  let output: PipelineOutput;
+  if (routed.route === "media") {
+    output = await runAudioPipeline(routed.mediaPath, {
+      settings,
+      options: { ...options, runId },
+      onProgress: params?.onProgress,
+      onStepTiming: params?.onStepTiming,
+      checkpoint: ckpt,
+      existingSegments: params?.existingSegments,
+      existingNotes: params?.existingNotes,
+      existingQuiz: params?.existingQuiz,
+      quotaTracker: params?.quotaTracker,
+      onQuotaPause: params?.onQuotaPause,
+      onQuotaResume: params?.onQuotaResume,
+      onPieceSaved: params?.onPieceSaved,
+      llm: params?.llm,
+      healthMap: params?.healthMap,
+    });
+  } else {
+    await ckpt.saveText("source_kind.txt", routed.sourceKind);
+    output = await runTextPipeline(routed.text, {
+      sourceKind: routed.sourceKind,
+      settings,
+      options: { ...options, runId },
+      onProgress: params?.onProgress,
+      onStepTiming: params?.onStepTiming,
+      checkpoint: ckpt,
+      existingNotes: params?.existingNotes,
+      existingQuiz: params?.existingQuiz,
+      llm: params?.llm,
+      healthMap: params?.healthMap,
+    });
+  }
+
+  return {
+    ...output,
+    stepTimings: [...routingTimings, ...output.stepTimings],
+  };
 }

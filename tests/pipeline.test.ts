@@ -280,17 +280,17 @@ describe("Checkpointed resume & TOC", () => {
         ...chunkPlainText("Second chunk text for testing.", { minWords: 1, targetWords: 5, maxWords: 10 }),
       ].map((c, idx) => ({ ...c, index: idx }));
 
-      const completeJsonMock = vi
+      const completeMock = vi
         .fn()
-        .mockResolvedValueOnce({
-          topics_covered: ["Second Topic"],
-          markdown_notes: "## Second Topic (Section 2)\n\n- Newly generated bullet point.",
-        })
-        .mockResolvedValueOnce({
-          terms: [{ term: "Cached", definition: "Saved state", location: "Section 1" }],
-        });
+        .mockResolvedValueOnce("## Second Topic (Section 2)\n\n- Newly generated bullet point.");
+      const completeJsonMock = vi.fn().mockResolvedValueOnce({
+        terms: [{ term: "Cached", definition: "Saved state", location: "Section 1" }],
+      });
 
-      const fakeLlm = { completeJson: completeJsonMock } as unknown as OpenRouterClient;
+      const fakeLlm = {
+        complete: completeMock,
+        completeJson: completeJsonMock,
+      } as unknown as OpenRouterClient;
 
       const bundle = await generateNotesMapReduce(chunks, fakeLlm, {
         checkpoint: ckpt,
@@ -298,8 +298,9 @@ describe("Checkpointed resume & TOC", () => {
         sourceKind: "text",
       });
 
-      // Only 1 chunk call + 1 glossary call (chunk 0 was resumed from checkpoint)
-      expect(completeJsonMock).toHaveBeenCalledTimes(2);
+      // Only 1 chunk call (complete) + 1 glossary call (completeJson)
+      expect(completeMock).toHaveBeenCalledTimes(1);
+      expect(completeJsonMock).toHaveBeenCalledTimes(1);
       expect(bundle.notesMarkdown).toContain("# Resume Test");
       expect(bundle.notesMarkdown).toContain("## Table of Contents");
       expect(bundle.notesMarkdown).toContain("Cached definition from previous run.");

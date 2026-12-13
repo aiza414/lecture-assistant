@@ -110,14 +110,11 @@ export async function extractLectureTermHints(params: {
       extracted.abbreviations,
       extracted.formulas
     );
-    const merged = mergeUniqueTerms(userTerms, extractedUnique).slice(
-      0,
-      Math.max(80, userTerms.length)
-    );
+    const merged = mergeUniqueTerms(userTerms, extractedUnique).slice(0, 80);
     if (ckpt) await ckpt.saveJson("term_hints.json", merged);
     return merged;
   } catch {
-    const merged = mergeUniqueTerms(userTerms);
+    const merged = mergeUniqueTerms(userTerms).slice(0, 80);
     if (ckpt) await ckpt.saveJson("term_hints.json", merged);
     return merged;
   }
@@ -276,7 +273,7 @@ const MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT = [
   "You are an expert academic transcript editor performing BOTH segment classification AND context-adapted post-ASR correction in ONE pass.",
   "You receive a TARGET window (~2000 words) of timestamped segments, optional NEIGHBORING context segments, and the lecture's TECHNICAL TERMS list.",
   "For EVERY target segment index, return an entry in `items`:",
-  "- classification: 'lecture_content' (teaching, examples, formulas, definitions, Q&A about subject), 'administrative' (roll call, deadlines, syllabus logistics, mic checks, breaks), 'off_topic' (jokes, unrelated chatter), or 'unclear' (unintelligible/garbled speech).",
+  "- classification: 'lecture_content' (teaching, examples, formulas, definitions, Q&A about subject), 'administrative' (greetings like salam/assalamu alaikum, 'Lecture begins', roll call, deadlines, syllabus logistics, mic checks, breaks), 'off_topic' (jokes, intro/outro small talk, unrelated chatter), or 'unclear' (unintelligible/garbled speech).",
   "- is_important_callout: true if it is an exam hint, deadline, or 'this is important' / 'star mark' emphasis (even if administrative like an exam deadline!).",
   "- possible_misstatement: true ONLY if the statement clearly contradicts well-established basic facts without altering spoken words.",
   "For `corrections`, ONLY check segments NOT marked [HIGH_ASR_CONF]:",
@@ -285,6 +282,140 @@ const MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT = [
   "3. NEVER rewrite phrasing stylistically, NEVER guess unclear speech (mark classification='unclear' instead), and NEVER invent content for silence gaps.",
   "Return ONLY JSON matching `{ \"items\": [{ \"index\": number, \"classification\": string, \"is_important_callout\": boolean, \"possible_misstatement\": boolean, \"reason\": string }], \"corrections\": [{ \"index\": number, \"corrected_text\": string, \"confidence\": number, \"reason\": string }] }`.",
 ].join("\n");
+
+const URDU_CHAR_TO_LATIN: Record<string, string> = {
+  ا: "",
+  آ: "",
+  أ: "",
+  إ: "",
+  ع: "",
+  ء: "",
+  ب: "b",
+  پ: "p",
+  ت: "t",
+  ٹ: "t",
+  ط: "t",
+  ث: "s",
+  س: "s",
+  ص: "s",
+  ج: "j",
+  چ: "ch",
+  ح: "h",
+  ہ: "h",
+  ھ: "h",
+  خ: "kh",
+  د: "d",
+  ڈ: "d",
+  ذ: "s",
+  ز: "s",
+  ض: "s",
+  ظ: "s",
+  ر: "r",
+  ڑ: "r",
+  ژ: "sh",
+  ش: "sh",
+  غ: "gh",
+  ف: "f",
+  ق: "k",
+  ک: "k",
+  ك: "k",
+  گ: "g",
+  ل: "l",
+  م: "m",
+  ن: "n",
+  ں: "n",
+  و: "",
+  ؤ: "",
+  ی: "",
+  ي: "",
+  ئ: "",
+  ے: "",
+};
+
+const URDU_WORD_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+/g;
+
+function englishSkeleton(term: string): string {
+  const s = term
+    .toLowerCase()
+    .replace(/tion|sion/g, "shn")
+    .replace(/ph/g, "f")
+    .replace(/c([eiy])/g, "s$1")
+    .replace(/c/g, "k")
+    .replace(/q/g, "k")
+    .replace(/[wv]/g, "v")
+    .replace(/z/g, "s")
+    .replace(/[^a-z]/g, "")
+    .replace(/([a-z])\1+/g, "$1");
+  return s.replace(/[aeiouy]/g, "");
+}
+
+function urduSkeleton(word: string): string {
+  let out = "";
+  const chars = [...word];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    // Handle aspirated digraphs like تھ -> th, پھ -> f/ph, کھ -> kh
+    if (i + 1 < chars.length && (chars[i + 1] === "ھ" || chars[i + 1] === "ہ")) {
+      if (ch === "ت" || ch === "ٹ") {
+        out += "th";
+        i += 1;
+        continue;
+      }
+      if (ch === "پ") {
+        out += "f";
+        i += 1;
+        continue;
+      }
+    }
+    const mapped = URDU_CHAR_TO_LATIN[ch];
+    if (mapped !== undefined) {
+      out += mapped;
+    }
+  }
+  return out.replace(/([a-z])\1+/g, "$1");
+}
+
+/**
+ * In Mixed mode, restore English technical terms from the term-hint list
+ * when Whisper wrote them phonetically in Urdu/Arabic script (script normalization only).
+ */
+export function restoreEnglishTechnicalTermsFromHints(
+  text: string,
+  termHints: string[]
+): string {
+  if (!text || termHints.length === 0 || !URDU_WORD_RE.test(text)) {
+    return text;
+  }
+  URDU_WORD_RE.lastIndex = 0;
+
+  const hintBySkeleton = new Map<string, string>();
+  for (const rawHint of termHints) {
+    const hint = rawHint.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9\s\-/+.]*$/.test(hint) || hint.length < 4) continue;
+    const skel = englishSkeleton(hint);
+    if (skel.length >= 4 && !hintBySkeleton.has(skel)) {
+      hintBySkeleton.set(skel, hint);
+    }
+  }
+  if (hintBySkeleton.size === 0) return text;
+
+  // First try 2-word Urdu transliteration spans (e.g. "فوٹو سنتھیسز" -> photosynthesis)
+  let updated = text.replace(
+    /([\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+)\s+([\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+)/g,
+    (full, w1: string, w2: string) => {
+      const skel = urduSkeleton(w1 + w2);
+      return hintBySkeleton.get(skel) ?? full;
+    }
+  );
+
+  // Then single Urdu-script tokens
+  updated = updated.replace(URDU_WORD_RE, (token) => {
+    const skel = urduSkeleton(token);
+    return hintBySkeleton.get(skel) ?? token;
+  });
+
+  return updated;
+}
 
 export function isHighWhisperConfidence(seg: TranscriptSegment): boolean {
   if (typeof seg.whisper_avg_logprob !== "number") return false;
@@ -402,6 +533,11 @@ export async function classifyAndCorrectTranscriptWindows(
               MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT,
               "SCRIPT MODE = ENGLISH ONLY: For every intelligible segment containing Urdu script or Roman Urdu, provide a correction in `corrections` that translates the Urdu parts into natural English (NEVER Roman Urdu), keeps English technical terms as spoken, and NEVER uses translation to fix or guess unclear audio (`[unclear at hh:mm:ss]` or garbled segments stay `classification='unclear'` and `[unclear at hh:mm:ss]`).",
             ].join("\n")
+          : normScript === "mixed"
+          ? [
+              MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT,
+              "SCRIPT MODE = MIXED: Keep Urdu in Urdu script and English in English, EXCEPT if Whisper wrote an English technical term from Technical Terms in Urdu script, restore ONLY that technical term to its English spelling from Technical Terms (script normalization only; do not translate Urdu words).",
+            ].join("\n")
           : MERGED_CLASSIFY_CORRECT_SYSTEM_PROMPT;
 
         const resp = await llm.completeJson(
@@ -471,6 +607,24 @@ export async function classifyAndCorrectTranscriptWindows(
           !seg.text.includes("[low-confidence negation]")
         ) {
           seg.text = `${seg.text} [low-confidence negation]`;
+        }
+        if (normScript === "mixed" && !seg.text.includes("[unclear at ")) {
+          const normalized = restoreEnglishTechnicalTermsFromHints(seg.text, termHints);
+          if (normalized !== seg.text) {
+            seg.text = normalized;
+            if (!seg.flags.includes("script_normalized")) {
+              seg.flags.push("script_normalized");
+            }
+          }
+        }
+        if (
+          seg.classification === "lecture_content" &&
+          !seg.is_important_callout &&
+          /^(?:assalam[- ]?o[- ]?alaikum|salam|wa\s+alaikum\s+assalam|good\s+(?:morning|afternoon|evening)|lecture\s+begins|hello\s+everyone|can\s+you\s+hear\s+me)[\s.!?,]*$/i.test(
+            seg.text.trim()
+          )
+        ) {
+          seg.classification = "administrative";
         }
         updated[idx] = seg;
       }
