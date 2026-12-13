@@ -78,3 +78,5 @@ In your Vercel project settings:
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 3. In your Supabase project's **Authentication -> URL Configuration**, make sure **Site URL** and **Redirect URLs** include both your Vercel domain (e.g., `https://your-app.vercel.app`) and `http://localhost:3000`.
 4. Deploy. Keep `npm run worker` running on your local machine (or a persistent server with `ffmpeg`) to process queued jobs. Video platform links are best-effort; upload/local path are primary.
+
+   
