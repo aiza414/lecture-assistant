@@ -306,6 +306,8 @@ export default function LectureDetailPage() {
           events={events}
           retrying={retrying}
           onRetry={() => void handleRetry()}
+          hasNotes={Boolean(notes)}
+          hasSegments={segments.length > 0}
         />
       )}
 
@@ -344,6 +346,8 @@ export default function LectureDetailPage() {
           events={events}
           retrying={retrying}
           onRetry={() => void handleRetry()}
+          hasNotes={Boolean(notes)}
+          hasSegments={segments.length > 0}
         />
       )}
     </div>

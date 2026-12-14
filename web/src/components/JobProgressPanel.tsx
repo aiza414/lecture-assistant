@@ -1,6 +1,8 @@
 "use client";
 
-import { AlertCircle, CheckCircle2, Clock, Loader2, RotateCcw } from "lucide-react";
+import Link from "next/link";
+import { AlertCircle, CheckCircle2, Clock, Loader2, RotateCcw, Upload } from "lucide-react";
+import { friendlyError } from "../lib/friendlyError";
 import type { JobEventRow, JobRow } from "@/lib/types";
 
 interface JobProgressPanelProps {
@@ -8,6 +10,8 @@ interface JobProgressPanelProps {
   events: JobEventRow[];
   retrying: boolean;
   onRetry: () => void;
+  hasNotes?: boolean;
+  hasSegments?: boolean;
 }
 
 function formatEtaTime(isoOrDate: string): string | null {
@@ -76,7 +80,38 @@ export function getJobStatusDisplay(
   };
 }
 
-export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgressPanelProps) {
+function EventLogList({ events, className }: { events: JobEventRow[]; className: string }) {
+  return (
+    <div className={className}>
+      {events.map((ev) => (
+        <div
+          key={ev.id}
+          className={`flex items-start gap-2 ${
+            ev.level === "error"
+              ? "text-red-700"
+              : ev.level === "notice"
+              ? "text-amber-700"
+              : "text-slate-700"
+          }`}
+        >
+          <span className="shrink-0 text-slate-400">
+            {new Date(ev.created_at).toLocaleTimeString()}
+          </span>
+          <span className="break-words">{ev.message}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function JobProgressPanel({
+  job,
+  events,
+  retrying,
+  onRetry,
+  hasNotes = false,
+  hasSegments = false,
+}: JobProgressPanelProps) {
   if (!job) {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">
@@ -91,6 +126,19 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
   const isPartial = display.kind === "partial";
   const isFailed = display.kind === "failed";
   const isDone = display.kind === "completed";
+
+  const friendly = isFailed || isPartial ? friendlyError(job.error_message) : null;
+  const showRetry = Boolean(
+    (isFailed || isPartial) && (friendly?.retryable || (isPartial && !job.error_message))
+  );
+  const showUploadNew = Boolean((isFailed || isPartial) && !showRetry && friendly?.suggestUpload);
+  const failedStep =
+    job.checkpoint_state?.failed_step ||
+    (job.current_step.startsWith("partial:") ? job.current_step.slice("partial:".length) : "");
+  const notesAvailable =
+    hasNotes ||
+    failedStep.toLowerCase().includes("quiz") ||
+    (job.error_message ?? "").toLowerCase().includes("practicequestions");
 
   return (
     <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -111,19 +159,30 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
           </div>
         </div>
 
-        {(isFailed || isPartial) && (
-          <button
-            type="button"
-            disabled={retrying}
-            onClick={onRetry}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>
-              {retrying ? "Re-queueing..." : isPartial ? "Retry notes" : "Resume / Retry Job"}
-            </span>
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {showRetry && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={onRetry}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>
+                {retrying ? "Re-queueing..." : isPartial ? "Retry notes" : "Resume / Retry Job"}
+              </span>
+            </button>
+          )}
+          {showUploadNew && (
+            <Link
+              href="/"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Upload a new file</span>
+            </Link>
+          )}
+        </div>
       </div>
 
       <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
@@ -141,10 +200,26 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
         />
       </div>
 
-      {isPartial && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-          <strong>Transcript saved.</strong> Click <strong>Retry notes</strong> to re-run only the failed step and remaining stages.
-          {job.error_message ? ` (${job.error_message})` : ""}
+      {(isFailed || isPartial) && friendly && (
+        <div
+          className={`space-y-1.5 rounded-lg border px-3.5 py-3 text-xs ${
+            isPartial
+              ? "border-amber-200 bg-amber-50 text-amber-900"
+              : "border-red-200 bg-red-50 text-red-800"
+          }`}
+        >
+          <p className="font-bold">{friendly.title}</p>
+          <p>{friendly.explanation}</p>
+          <p>{friendly.action}</p>
+          {isPartial && (
+            <p className="pt-1 font-medium">
+              {notesAvailable
+                ? "Saved so far: transcript, notes, and glossary are available even if the quiz failed."
+                : hasSegments
+                ? "Saved so far: your transcript is saved (notes and glossary remain available whenever completed before a quiz failure)."
+                : "Saved so far: partial results are saved (notes and glossary are available even if the quiz failed)."}
+            </p>
+          )}
         </div>
       )}
 
@@ -165,32 +240,32 @@ export function JobProgressPanel({ job, events, retrying, onRetry }: JobProgress
         </div>
       )}
 
-      {isFailed && job.error_message && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800">
-          <strong>Error:</strong> {job.error_message}
-        </div>
+      {(isFailed || isPartial) && (job.error_message || events.length > 0) && (
+        <details className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+          <summary className="cursor-pointer select-none font-medium text-slate-800">
+            Technical details
+          </summary>
+          <div className="mt-2.5 space-y-2.5">
+            {job.error_message && (
+              <div className="break-words rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-xs text-red-700">
+                {job.error_message}
+              </div>
+            )}
+            {events.length > 0 && (
+              <EventLogList
+                events={events}
+                className="max-h-56 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2.5 font-mono text-xs"
+              />
+            )}
+          </div>
+        </details>
       )}
 
-      {events.length > 0 && (
-        <div className="max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 font-mono text-xs">
-          {events.map((ev) => (
-            <div
-              key={ev.id}
-              className={`flex items-start gap-2 ${
-                ev.level === "error"
-                  ? "text-red-700"
-                  : ev.level === "notice"
-                  ? "text-amber-700"
-                  : "text-slate-700"
-              }`}
-            >
-              <span className="shrink-0 text-slate-400">
-                {new Date(ev.created_at).toLocaleTimeString()}
-              </span>
-              <span className="break-words">{ev.message}</span>
-            </div>
-          ))}
-        </div>
+      {!isFailed && !isPartial && events.length > 0 && (
+        <EventLogList
+          events={events}
+          className="max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3 font-mono text-xs"
+        />
       )}
     </div>
   );

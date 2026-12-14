@@ -14,9 +14,11 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
-import { slugifyHeading } from "@lecture-assistant/shared";
 import { buildMarkdownExport, slugifyFilename } from "@/lib/exportMarkdown";
 import type { LectureRow, NotesRow, QuizRow } from "@/lib/types";
+
+const URDU_FONT_STACK =
+  '"Jameel Noori Nastaleeq", "Alvi Nastaleeq", "Noto Nastaliq Urdu", "Urdu Typesetting", "Noto Naskh Arabic", "Geeza Pro", Tahoma, system-ui, -apple-system, sans-serif';
 
 interface NotesViewerProps {
   lecture: LectureRow;
@@ -40,16 +42,44 @@ function extractText(node: ReactNode): string {
   return "";
 }
 
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .replace(/\s+#+\s*$/, "")
+    .trim();
+}
+
+function slugifyHeadingUnicode(text: string): string {
+  const clean = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "");
+  return clean || "section";
+}
+
 function extractToc(markdown: string): TocEntry[] {
   const entries: TocEntry[] = [];
   const seen = new Map<string, number>();
+  let inCodeBlock = false;
 
   for (const line of markdown.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
     const match = line.match(/^(#{2,3})\s+(.*)$/);
     if (!match) continue;
     const level = match[1].length as 2 | 3;
-    const text = match[2].trim();
-    const base = slugifyHeading(text);
+    const text = stripInlineMarkdown(match[2]);
+    const base = slugifyHeadingUnicode(text);
     const count = seen.get(base) ?? 0;
     seen.set(base, count + 1);
     const id = count === 0 ? base : `${base}-${count}`;
@@ -71,7 +101,7 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
 
   function resolveHeadingId(children: ReactNode): string {
     const txt = extractText(children).trim();
-    const base = slugifyHeading(txt);
+    const base = slugifyHeadingUnicode(txt);
     const count = seenHeadingSlugs.get(base) ?? 0;
     seenHeadingSlugs.set(base, count + 1);
     return count === 0 ? base : `${base}-${count}`;
@@ -195,7 +225,7 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
 
       <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
         {tocEntries.length > 0 && (
-          <aside className="hidden lg:block">
+          <aside className="hidden lg:block" style={{ fontFamily: URDU_FONT_STACK }}>
             <div className="sticky top-20 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
               <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500">
                 Contents
@@ -205,6 +235,7 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
                   <a
                     key={item.id}
                     href={`#${item.id}`}
+                    dir="auto"
                     className={`block truncate rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 ${
                       item.level === 3 ? "pl-5 text-slate-500" : "font-medium"
                     }`}
@@ -218,24 +249,32 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
         )}
 
         <div className="min-w-0 space-y-6">
-          <article className="markdown-notes rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+          <article
+            dir="auto"
+            style={{ fontFamily: URDU_FONT_STACK }}
+            className="markdown-notes rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8"
+          >
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
               rehypePlugins={[rehypeKatex]}
               components={{
+                h1: ({ children }) => <h1 dir="auto">{children}</h1>,
                 h2: ({ children }) => (
-                  <h2 id={resolveHeadingId(children)} className="scroll-mt-20">
+                  <h2 id={resolveHeadingId(children)} dir="auto" className="scroll-mt-20">
                     {children}
                   </h2>
                 ),
                 h3: ({ children }) => (
-                  <h3 id={resolveHeadingId(children)} className="scroll-mt-20">
+                  <h3 id={resolveHeadingId(children)} dir="auto" className="scroll-mt-20">
                     {children}
                   </h3>
                 ),
+                h4: ({ children }) => <h4 dir="auto">{children}</h4>,
                 p: ({ children }) => <p dir="auto">{children}</p>,
                 li: ({ children }) => <li dir="auto">{children}</li>,
                 blockquote: ({ children }) => <blockquote dir="auto">{children}</blockquote>,
+                th: ({ children }) => <th dir="auto">{children}</th>,
+                td: ({ children }) => <td dir="auto">{children}</td>,
               }}
             >
               {notes.notes_markdown}
@@ -245,6 +284,8 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
           {Array.isArray(notes.glossary) && notes.glossary.length > 0 && (
             <section
               id="glossary-section"
+              dir="auto"
+              style={{ fontFamily: URDU_FONT_STACK }}
               className="scroll-mt-20 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
             >
               <h2 className="mb-4 text-lg font-bold text-slate-900">Glossary</h2>
@@ -260,9 +301,16 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
                   <tbody className="divide-y divide-slate-100">
                     {notes.glossary.map((item, idx) => (
                       <tr key={`${item.term}-${idx}`} className="align-top">
-                        <td className="px-3 py-2.5 font-semibold text-slate-900">{item.term}</td>
-                        <td className="px-3 py-2.5 text-slate-700">{item.definition}</td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono text-xs text-slate-500">
+                        <td dir="auto" className="px-3 py-2.5 font-semibold text-slate-900">
+                          {item.term}
+                        </td>
+                        <td dir="auto" className="px-3 py-2.5 text-slate-700">
+                          {item.definition}
+                        </td>
+                        <td
+                          dir="auto"
+                          className="whitespace-nowrap px-3 py-2.5 font-mono text-xs text-slate-500"
+                        >
                           {item.location}
                         </td>
                       </tr>
@@ -288,6 +336,7 @@ export function NotesViewer({ lecture, notes, quiz }: NotesViewerProps) {
               {showExcluded && (
                 <div
                   dir="auto"
+                  style={{ fontFamily: URDU_FONT_STACK }}
                   className="markdown-notes mt-4 border-t border-slate-100 pt-4 text-sm text-slate-700"
                 >
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>

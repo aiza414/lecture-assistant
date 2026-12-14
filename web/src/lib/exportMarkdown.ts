@@ -1,9 +1,73 @@
-import {
-  buildTableOfContents,
-  deduplicateMarkdownBullets,
-  wrapRtlLinesWithUnicodeIsolates,
-} from "@lecture-assistant/shared";
+import { deduplicateMarkdownBullets } from "@lecture-assistant/shared";
 import type { LectureRow, NotesRow, QuizRow } from "./types";
+
+const URDU_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const RLI = "\u2067";
+const PDI = "\u2069";
+
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .replace(/\s+#+\s*$/, "")
+    .trim();
+}
+
+function slugifyHeadingUnicode(text: string): string {
+  const clean = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "");
+  return clean || "section";
+}
+
+function buildUnicodeTableOfContents(markdown: string): string {
+  const entries: { level: 2 | 3; text: string; id: string }[] = [];
+  const seen = new Map<string, number>();
+  let inCodeBlock = false;
+
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
+    const match = line.match(/^(#{2,3})\s+(.*)$/);
+    if (!match) continue;
+    const level = match[1].length as 2 | 3;
+    const text = stripInlineMarkdown(match[2]);
+    const base = slugifyHeadingUnicode(text);
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    const id = count === 0 ? base : `${base}-${count}`;
+    entries.push({ level, text, id });
+  }
+
+  if (entries.length === 0) return "";
+  const tocLines = ["## Table of Contents", ""];
+  for (const entry of entries) {
+    const indent = entry.level === 3 ? "  " : "";
+    tocLines.push(`${indent}- [${entry.text}](#${entry.id})`);
+  }
+  return tocLines.join("\n");
+}
+
+function wrapUrduLinesWithIsolates(markdown: string): string {
+  return markdown
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!URDU_CHAR_RE.test(line)) return line;
+      if (line.startsWith(RLI) && line.endsWith(PDI)) return line;
+      return `${RLI}${line}${PDI}`;
+    })
+    .join("\n");
+}
 
 /**
  * Strip embedded H1 title, Table of Contents, and Glossary sections from saved notes_markdown
@@ -100,7 +164,7 @@ export function buildMarkdownExport(
   lines.push("");
 
   const tocSource = [cleanBody, glossaryBlock].filter(Boolean).join("\n\n");
-  const toc = buildTableOfContents(tocSource);
+  const toc = buildUnicodeTableOfContents(tocSource);
   if (toc) {
     lines.push(toc);
     lines.push("");
@@ -163,7 +227,7 @@ export function buildMarkdownExport(
     lines.push("");
   }
 
-  return wrapRtlLinesWithUnicodeIsolates(lines.join("\n"));
+  return wrapUrduLinesWithIsolates(lines.join("\n"));
 }
 
 export function slugifyFilename(title: string): string {

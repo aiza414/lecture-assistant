@@ -5,6 +5,9 @@ import { gradeQuiz, type QuizGradeResult } from "@lecture-assistant/shared";
 import { CheckCircle2, Eye, EyeOff, RotateCcw, Trophy, XCircle } from "lucide-react";
 import type { QuizRow } from "@/lib/types";
 
+const URDU_FONT_STACK =
+  '"Jameel Noori Nastaleeq", "Alvi Nastaleeq", "Noto Nastaliq Urdu", "Urdu Typesetting", "Noto Naskh Arabic", "Geeza Pro", Tahoma, system-ui, -apple-system, sans-serif';
+
 interface QuizScreenProps {
   quizzes: QuizRow[];
 }
@@ -43,7 +46,7 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
   const resultMap = new Map(gradeResult?.results.map((r) => [r.id, r]) ?? []);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" style={{ fontFamily: URDU_FONT_STACK }}>
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex items-center gap-2">
           <button
@@ -145,12 +148,14 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                   <span className="rounded bg-slate-100 px-2 py-0.5 capitalize text-slate-600">
                     {q.difficulty} · {q.question_type}
                   </span>
-                  <span className="ml-auto font-mono text-slate-400">
+                  <span dir="auto" className="ml-auto font-mono text-slate-400">
                     {q.source_section} ({q.source_timestamp})
                   </span>
                 </div>
 
-                <p className="mb-4 text-sm font-medium text-slate-900">{q.prompt}</p>
+                <p dir="auto" className="mb-4 text-sm font-medium text-slate-900">
+                  {q.prompt}
+                </p>
 
                 {q.format === "mcq" || q.format === "true_false" ? (
                   <div className="space-y-2">
@@ -162,6 +167,7 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                         return (
                           <label
                             key={option}
+                            dir="auto"
                             className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-sm transition ${
                               graded
                                 ? isExpected
@@ -183,7 +189,7 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                               onChange={() => setAnswers((prev) => ({ ...prev, [q.id]: option }))}
                               className="text-blue-600 focus:ring-blue-500"
                             />
-                            <span>{option}</span>
+                            <span dir="auto">{option}</span>
                           </label>
                         );
                       }
@@ -192,6 +198,7 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                 ) : (
                   <textarea
                     rows={2}
+                    dir="auto"
                     disabled={Boolean(gradeResult)}
                     placeholder="Write your short answer..."
                     value={selected}
@@ -215,12 +222,14 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                     )}
                     <div className="space-y-1">
                       {!graded.is_correct && (
-                        <div>
-                          <strong>Expected Answer:</strong> {graded.correct_answer}
+                        <div dir="auto">
+                          <strong>Expected Answer:</strong>{" "}
+                          <span dir="auto">{graded.correct_answer}</span>
                         </div>
                       )}
-                      <div>
-                        <strong>Explanation:</strong> {graded.explanation}
+                      <div dir="auto">
+                        <strong>Explanation:</strong>{" "}
+                        <span dir="auto">{graded.explanation}</span>
                       </div>
                     </div>
                   </div>
@@ -257,11 +266,13 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                   <span className="rounded bg-slate-100 px-2 py-0.5 capitalize text-slate-600">
                     {pq.difficulty} · {pq.question_type}
                   </span>
-                  <span className="ml-auto font-mono text-slate-400">
+                  <span dir="auto" className="ml-auto font-mono text-slate-400">
                     {pq.source_section} ({pq.source_timestamp})
                   </span>
                 </div>
-                <p className="text-sm font-medium text-slate-900">{pq.prompt}</p>
+                <p dir="auto" className="text-sm font-medium text-slate-900">
+                  {pq.prompt}
+                </p>
                 <div className="mt-3">
                   <button
                     type="button"
@@ -276,11 +287,12 @@ export function QuizScreen({ quizzes }: QuizScreenProps) {
                 </div>
                 {revealed && (
                   <div className="mt-3 space-y-1.5 rounded-xl bg-slate-50 p-3.5 text-xs text-slate-800">
-                    <div>
-                      <strong>Answer:</strong> {pq.answer}
+                    <div dir="auto">
+                      <strong>Answer:</strong> <span dir="auto">{pq.answer}</span>
                     </div>
-                    <div>
-                      <strong>Explanation:</strong> {pq.explanation}
+                    <div dir="auto">
+                      <strong>Explanation:</strong>{" "}
+                      <span dir="auto">{pq.explanation}</span>
                     </div>
                   </div>
                 )}

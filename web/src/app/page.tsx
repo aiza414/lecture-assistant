@@ -377,6 +377,14 @@ export default function HomePage() {
     }
   }
 
+  const isDocumentSelected =
+    (tab === "upload" &&
+      selectedFile !== null &&
+      DOCUMENT_UPLOAD_EXTENSIONS.has(getExtension(selectedFile.name))) ||
+    (tab === "local_path" &&
+      DOCUMENT_UPLOAD_EXTENSIONS.has(getExtension(normalizeLocalInputPath(localPath))));
+  const isScriptDisabled = tab === "text" || isDocumentSelected;
+
   const tabButton = (id: SourceTab, label: string, Icon: typeof Link2) => {
     const active = tab === id;
     return (
@@ -592,14 +600,24 @@ export default function HomePage() {
           </div>
           {language !== "en" && (
             <div>
-              <label htmlFor="script" className="mb-1 block text-xs font-medium text-slate-700">
+              <label
+                htmlFor="script"
+                className={`mb-1 block text-xs font-medium ${
+                  isScriptDisabled ? "text-slate-400" : "text-slate-700"
+                }`}
+              >
                 Script Preference
               </label>
               <select
                 id="script"
                 value={scriptPreference}
+                disabled={isScriptDisabled}
                 onChange={(e) => setScriptPreference(e.target.value as ScriptPreference)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                className={`w-full rounded-lg border px-3 py-2 text-sm focus:border-blue-500 focus:outline-none ${
+                  isScriptDisabled
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100 text-slate-400 opacity-75"
+                    : "border-slate-300 bg-white text-slate-900"
+                }`}
               >
                 {SCRIPT_PREFERENCE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -607,6 +625,10 @@ export default function HomePage() {
                   </option>
                 ))}
               </select>
+              <p className="mt-1.5 text-xs text-slate-500">
+                Script applies to audio/video lectures. For PDFs and documents the output follows the
+                document&apos;s language: Urdu document gives Urdu, otherwise English.
+              </p>
             </div>
           )}
           <div>
