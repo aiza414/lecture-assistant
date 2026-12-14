@@ -29,6 +29,7 @@ import {
   type ModelHealthSummaryItem,
 } from "./llmClient.js";
 import { generateNotesMapReduce, type NotesBundle } from "./notes.js";
+import { resolveOutputLanguage } from "./prompts.js";
 import { generatePracticeQuestions, generateQuiz } from "./quiz.js";
 import type { GroqQuotaTracker } from "./quota.js";
 import {
@@ -256,6 +257,7 @@ async function runLlmStages(params: {
   } = params;
 
   const resumeFrom = options.resumeFromStep;
+  const outputLanguage = resolveOutputLanguage(sourceKind, sourceText, options.scriptPreference);
   const getHealth = () =>
     typeof llm.getHealthSummary === "function" ? llm.getHealthSummary() : undefined;
 
@@ -275,6 +277,7 @@ async function runLlmStages(params: {
         lectureTitle: options.title ?? "Lecture Study Notes",
         subject: options.subject ?? "",
         language: options.language ?? "mixed",
+        outputLanguage,
         technicalTerms: termHints,
         sourceKind,
         excludedSegments,
@@ -348,12 +351,14 @@ async function runLlmStages(params: {
         numQuestions: Math.min(numQuestions, 8),
         difficulty: options.difficulty ?? "mixed",
         topic: options.topic,
+        outputLanguage,
       });
       const qz = await generateQuiz(notes.notesMarkdown, llm, {
         checkpoint: ckpt,
         numQuestions,
         difficulty: options.difficulty ?? "mixed",
         topic: options.topic,
+        outputLanguage,
       });
       return { value: { practiceQuestions: pq, quiz: qz }, status: "completed" };
     });
@@ -408,6 +413,7 @@ async function runLlmStages(params: {
         llm,
         {
           checkpoint: ckpt,
+          outputLanguage,
           onProgress,
         }
       );

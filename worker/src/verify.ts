@@ -4,20 +4,22 @@ import {
   type FlaggedItem,
   type GlossaryTerm,
   type QuizPayload,
+  type ScriptPreference,
   type VerificationBatchResult,
   type VerificationReport,
   type VerificationStatus,
 } from "@lecture-assistant/shared";
 import type { CheckpointAdapter } from "./checkpoint.js";
 import type { OpenRouterClient } from "./llmClient.js";
-import { VERIFY_BATCH_SYSTEM_PROMPT } from "./prompts.js";
+import { buildVerifyBatchSystemPrompt } from "./prompts.js";
 
 async function verifySingleBatch(
   target: "notes" | "glossary" | "quiz",
   sourceExcerpt: string,
   targetContent: string,
   llm: OpenRouterClient,
-  ckpt?: CheckpointAdapter
+  ckpt?: CheckpointAdapter,
+  outputLanguage?: ScriptPreference
 ): Promise<{ status: VerificationStatus; result?: VerificationBatchResult }> {
   const ckptKey = `verification_${target}.json`;
   if (ckpt) {
@@ -30,7 +32,7 @@ async function verifySingleBatch(
   try {
     const result = await llm.completeJson(
       [
-        { role: "system", content: VERIFY_BATCH_SYSTEM_PROMPT },
+        { role: "system", content: buildVerifyBatchSystemPrompt(outputLanguage) },
         {
           role: "user",
           content: [
@@ -74,6 +76,7 @@ export async function verifyGroundingInBatches(
   llm: OpenRouterClient,
   options?: {
     checkpoint?: CheckpointAdapter;
+    outputLanguage?: ScriptPreference;
     onProgress?: (msg: string) => void;
   }
 ): Promise<VerificationReport> {
@@ -84,6 +87,7 @@ export async function verifyGroundingInBatches(
   }
 
   const sourceExcerpt = sourceText.slice(0, 18_000);
+  const outputLanguage = options?.outputLanguage;
 
   options?.onProgress?.("Verifying notes grounding...");
   const notesBatch = await verifySingleBatch(
@@ -91,7 +95,8 @@ export async function verifyGroundingInBatches(
     sourceExcerpt,
     notesMarkdown.slice(0, 14_000),
     llm,
-    ckpt
+    ckpt,
+    outputLanguage
   );
 
   options?.onProgress?.("Verifying glossary grounding...");
@@ -100,7 +105,8 @@ export async function verifyGroundingInBatches(
     sourceExcerpt,
     JSON.stringify(glossary, null, 2).slice(0, 8_000),
     llm,
-    ckpt
+    ckpt,
+    outputLanguage
   );
 
   options?.onProgress?.("Verifying quiz grounding...");
@@ -109,7 +115,8 @@ export async function verifyGroundingInBatches(
     sourceExcerpt,
     JSON.stringify(quiz, null, 2).slice(0, 10_000),
     llm,
-    ckpt
+    ckpt,
+    outputLanguage
   );
 
   const batches = [notesBatch, glossaryBatch, quizBatch];

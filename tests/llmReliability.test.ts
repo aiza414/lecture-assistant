@@ -638,7 +638,7 @@ describe("Merged classify/correct, >60m verification skip, and partial job retry
 
       const out = await runAudioPipeline("", {
         settings: makeSettings(tmpDir, { verifyLong: false }),
-        options: { runId: "long-test", title: "Long Lecture" },
+        options: { runId: "long-test", title: "Long Lecture", numQuestions: 4 },
         checkpoint: ckpt,
         llm: fakeLlm,
       });

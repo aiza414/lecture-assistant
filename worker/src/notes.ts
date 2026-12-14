@@ -7,12 +7,18 @@ import {
   sanitizeEnglishStudyText,
   type GlossaryTerm,
   type LanguageHint,
+  type ScriptPreference,
   type TranscriptSegment,
 } from "@lecture-assistant/shared";
 import type { CheckpointAdapter } from "./checkpoint.js";
 import type { TextChunk } from "./chunker.js";
 import type { OpenRouterClient } from "./llmClient.js";
-import { buildNotesSystemPrompt, GLOSSARY_SYSTEM_PROMPT, isMediaSourceKind } from "./prompts.js";
+import {
+  buildGlossarySystemPrompt,
+  buildNotesSystemPrompt,
+  detectDocumentLanguage,
+  isMediaSourceKind,
+} from "./prompts.js";
 
 export interface NoteChunkRecord {
   chunkIndex: number;
@@ -128,7 +134,20 @@ function formatGlossaryMarkdown(glossary: GlossaryTerm[]): string {
   return lines.join("\n");
 }
 
-function deduplicateGlossary(terms: GlossaryTerm[]): GlossaryTerm[] {
+function sanitizeStudyField(
+  text: string,
+  outputLanguage: ScriptPreference,
+  fallbackLocation?: string
+): string {
+  return outputLanguage === "english"
+    ? sanitizeEnglishStudyText(text, fallbackLocation)
+    : text.trim();
+}
+
+function deduplicateGlossary(
+  terms: GlossaryTerm[],
+  outputLanguage: ScriptPreference = "english"
+): GlossaryTerm[] {
   const seen = new Set<string>();
   const out: GlossaryTerm[] = [];
   for (const t of terms) {
@@ -136,9 +155,9 @@ function deduplicateGlossary(terms: GlossaryTerm[]): GlossaryTerm[] {
     if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push({
-      term: sanitizeEnglishStudyText(t.term.trim(), t.location),
-      definition: sanitizeEnglishStudyText(t.definition.trim(), t.location),
-      location: sanitizeEnglishStudyText(t.location.trim()),
+      term: sanitizeStudyField(t.term.trim(), outputLanguage, t.location),
+      definition: sanitizeStudyField(t.definition.trim(), outputLanguage, t.location),
+      location: sanitizeStudyField(t.location.trim(), outputLanguage),
     });
   }
   return out;
@@ -147,16 +166,17 @@ function deduplicateGlossary(terms: GlossaryTerm[]): GlossaryTerm[] {
 async function generateGlossaryFromNotes(
   notesBody: string,
   llm: OpenRouterClient,
-  technicalTerms: string[]
+  technicalTerms: string[],
+  outputLanguage: ScriptPreference = "english"
 ): Promise<GlossaryTerm[]> {
   const excerpt = notesBody.slice(0, 24_000);
   const termsHint = technicalTerms.length > 0 ? technicalTerms.join(", ") : "None";
   const parsed = await llm.completeJson(
     [
-      { role: "system", content: GLOSSARY_SYSTEM_PROMPT },
+      { role: "system", content: buildGlossarySystemPrompt(outputLanguage) },
       {
         role: "user",
-        content: `Custom vocabulary hints: ${termsHint}\n\nFinished Study Notes:\n${excerpt}`,
+        content: `Output Language: ${outputLanguage}\nCustom vocabulary hints: ${termsHint}\n\nFinished Study Notes:\n${excerpt}`,
       },
     ],
     GlossaryOutputSchema,
@@ -168,7 +188,7 @@ async function generateGlossaryFromNotes(
       repairAttempts: 1,
     }
   );
-  return deduplicateGlossary(parsed.terms);
+  return deduplicateGlossary(parsed.terms, outputLanguage);
 }
 
 export async function generateNotesMapReduce(
@@ -179,6 +199,7 @@ export async function generateNotesMapReduce(
     lectureTitle?: string;
     subject?: string;
     language?: LanguageHint;
+    outputLanguage?: ScriptPreference;
     technicalTerms?: string[];
     sourceKind?: string;
     excludedSegments?: TranscriptSegment[];
@@ -193,9 +214,13 @@ export async function generateNotesMapReduce(
   const ckpt = options.checkpoint;
   const title = options.lectureTitle?.trim() || "Lecture Study Notes";
   const subject = options.subject?.trim() || "General";
-  const language = options.language ?? "mixed";
   const terms = options.technicalTerms ?? [];
   const sourceKind = options.sourceKind ?? "audio";
+  const outputLanguage: ScriptPreference =
+    options.outputLanguage ??
+    (isMediaSourceKind(sourceKind)
+      ? "english"
+      : detectDocumentLanguage(chunks.map((c) => c.text).join("\n")));
   const excludedSegments = options.excludedSegments ?? [];
 
   if (ckpt) {
@@ -225,7 +250,7 @@ export async function generateNotesMapReduce(
     }
   }
 
-  const systemPrompt = buildNotesSystemPrompt(sourceKind);
+  const systemPrompt = buildNotesSystemPrompt(sourceKind, outputLanguage);
   const vocabLine = terms.length > 0 ? terms.join(", ") : "None provided";
   const topicsSoFar: string[] = [];
   const chunkRecords: NoteChunkRecord[] = [];
@@ -254,7 +279,7 @@ export async function generateNotesMapReduce(
     const userPrompt = [
       `Lecture Title: ${title}`,
       `Subject: ${subject}`,
-      `Language: ${language}`,
+      `Output Language: ${outputLanguage}`,
       `Technical Terms: ${vocabLine}`,
       `Chunk ${chunk.index + 1} of ${chunks.length} (${chunk.startLabel} to ${chunk.endLabel})`,
       `Topics covered so far: ${rollingContext}`,
@@ -276,8 +301,12 @@ export async function generateNotesMapReduce(
 
       const stripped = stripOuterMarkdownFence(rawMarkdown);
       const normalized = normalizeChunkHeadings(stripped);
+      const sanitizedNormalized =
+        outputLanguage === "english"
+          ? sanitizeEnglishStudyText(normalized, chunk.startLabel)
+          : normalized;
       const cleanedMd = deduplicateMarkdownBullets(
-        removeEmptyAndNoiseSections(sanitizeEnglishStudyText(normalized, chunk.startLabel))
+        removeEmptyAndNoiseSections(sanitizedNormalized)
       );
       if (!cleanedMd || cleanedMd.length < 10) {
         throw new Error(`Chunk ${chunk.index + 1} produced empty Markdown notes.`);
@@ -288,7 +317,7 @@ export async function generateNotesMapReduce(
         startLabel: chunk.startLabel,
         endLabel: chunk.endLabel,
         topicsCovered: extractTopicsFromMarkdown(cleanedMd).map((t) =>
-          sanitizeEnglishStudyText(t, chunk.startLabel)
+          sanitizeStudyField(t, outputLanguage, chunk.startLabel)
         ),
         markdownNotes: cleanedMd,
         failed: false,
@@ -334,9 +363,11 @@ export async function generateNotesMapReduce(
 
   if (failedChunkIndices.length > 0) {
     const partialToc = buildTableOfContents(mergedBody);
-    const partialMarkdown = sanitizeEnglishStudyText(
-      `# ${title}\n\n${visualNotice}${partialToc}\n\n---\n\n${mergedBody}\n`
-    );
+    const rawPartialMarkdown = `# ${title}\n\n${visualNotice}${partialToc}\n\n---\n\n${mergedBody}\n`;
+    const partialMarkdown =
+      outputLanguage === "english"
+        ? sanitizeEnglishStudyText(rawPartialMarkdown)
+        : rawPartialMarkdown;
     return {
       title,
       notesMarkdown: partialMarkdown,
@@ -348,14 +379,14 @@ export async function generateNotesMapReduce(
   }
 
   options.onProgress?.("Merging notes in original order and building glossary...");
-  const glossary = await generateGlossaryFromNotes(mergedBody, llm, terms);
+  const glossary = await generateGlossaryFromNotes(mergedBody, llm, terms, outputLanguage);
   const glossaryMd = formatGlossaryMarkdown(glossary);
 
   const fullBody = [mergedBody, glossaryMd].join("\n\n").trim();
   const tocMd = buildTableOfContents(fullBody);
-  const finalMarkdown = sanitizeEnglishStudyText(
-    `# ${title}\n\n${visualNotice}${tocMd}\n\n---\n\n${fullBody}\n`
-  );
+  const rawFinalMarkdown = `# ${title}\n\n${visualNotice}${tocMd}\n\n---\n\n${fullBody}\n`;
+  const finalMarkdown =
+    outputLanguage === "english" ? sanitizeEnglishStudyText(rawFinalMarkdown) : rawFinalMarkdown;
 
   if (ckpt) {
     await ckpt.saveText("notes.md", finalMarkdown);

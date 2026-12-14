@@ -123,6 +123,104 @@ function isModelNotFoundError(err: unknown): boolean {
   return status === 404 || code === "model_not_found" || /\bmodel_not_found\b/i.test(msg);
 }
 
+function isResponseFormatRejectedError(err: unknown): boolean {
+  if (isModelNotFoundError(err) || isRateLimitError(err)) {
+    return false;
+  }
+  const obj =
+    typeof err === "object" && err !== null
+      ? (err as {
+          status?: unknown;
+          statusCode?: unknown;
+          code?: unknown;
+          message?: unknown;
+          error?: { code?: unknown; message?: unknown };
+        })
+      : null;
+  const status = obj ? Number(obj.status ?? obj.statusCode) : NaN;
+  const code = String(obj?.code ?? obj?.error?.code ?? "").toLowerCase();
+  const msg =
+    err instanceof Error
+      ? err.message
+      : String(obj?.message ?? obj?.error?.message ?? err);
+
+  if (status === 400 || status === 422) {
+    return true;
+  }
+  if (code === "json_validate_failed" || code === "invalid_request_error") {
+    return true;
+  }
+  return /response_format|json_object|json_validate_failed|json mode/i.test(msg);
+}
+
+function stripMarkdownJsonFences(raw: string): string {
+  let text = stripJsonFences(raw).trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) {
+    const closedFence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (closedFence) {
+      text = closedFence[1].trim();
+    } else {
+      const openFence = text.match(/```(?:json)?\s*([\s\S]*)$/i);
+      if (openFence) {
+        text = openFence[1].trim();
+      }
+    }
+  }
+  return text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+}
+
+export function extractFirstBalancedJson(text: string): string {
+  let startIdx = -1;
+  let openChar: "{" | "[" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      startIdx = i;
+      openChar = ch;
+      break;
+    }
+  }
+  if (startIdx === -1 || openChar === null) {
+    return text.trim();
+  }
+
+  const closeChar = openChar === "{" ? "}" : "]";
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(startIdx, i + 1);
+      }
+    }
+  }
+
+  return text.slice(startIdx).trim();
+}
+
+export function prepareJsonForParsing(raw: string): string {
+  const unfenced = stripMarkdownJsonFences(raw);
+  return extractFirstBalancedJson(unfenced);
+}
+
 export class OpenRouterClient {
   private readonly openrouterClient: OpenAI | null;
   private readonly groqClient: Groq | null;
@@ -333,7 +431,8 @@ export class OpenRouterClient {
     candidate: ModelCandidate,
     messages: ChatMessage[],
     temperature: number,
-    maxTokens: number
+    maxTokens: number,
+    jsonMode = false
   ): Promise<{
     content: string;
     finishReason: string | null;
@@ -352,18 +451,42 @@ export class OpenRouterClient {
       }>;
     };
 
+    const callGroq = async (useJsonObject: boolean): Promise<typeof resp> => {
+      if (!this.groqClient) {
+        throw new LLMClientError("Groq client is not configured.");
+      }
+      const payload: Record<string, unknown> = {
+        model: candidate.model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        reasoning_effort: "low",
+      };
+      if (useJsonObject) {
+        payload.response_format = { type: "json_object" };
+      }
+      return (await this.groqClient.chat.completions.create(
+        payload as unknown as Parameters<Groq["chat"]["completions"]["create"]>[0]
+      )) as typeof resp;
+    };
+
     const callProvider = async (): Promise<typeof resp> => {
       if (candidate.provider === "groq") {
-        if (!this.groqClient) {
-          throw new LLMClientError("Groq client is not configured.");
+        if (jsonMode) {
+          try {
+            return await callGroq(true);
+          } catch (err: unknown) {
+            if (isResponseFormatRejectedError(err)) {
+              this.notify(
+                `Groq model '${candidate.model}' rejected response_format json_object; retrying once without it.`
+              );
+              await this.pace();
+              return await callGroq(false);
+            }
+            throw err;
+          }
         }
-        return (await this.groqClient.chat.completions.create({
-          model: candidate.model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-          reasoning_effort: "low",
-        } as unknown as Parameters<Groq["chat"]["completions"]["create"]>[0])) as typeof resp;
+        return await callGroq(false);
       }
       if (!this.openrouterClient) {
         throw new LLMClientError("OpenRouter client is not configured.");
@@ -418,9 +541,10 @@ export class OpenRouterClient {
     candidate: ModelCandidate,
     messages: ChatMessage[],
     temperature: number,
-    maxTokens: number
+    maxTokens: number,
+    jsonMode = false
   ): Promise<string> {
-    const first = await this.invokeProviderOnce(candidate, messages, temperature, maxTokens);
+    const first = await this.invokeProviderOnce(candidate, messages, temperature, maxTokens, jsonMode);
     if (first.content) {
       return first.content;
     }
@@ -476,7 +600,8 @@ export class OpenRouterClient {
     messages: ChatMessage[],
     temperature: number,
     maxTokens: number,
-    hasNextGroqCandidate: boolean
+    hasNextGroqCandidate: boolean,
+    jsonMode = false
   ): Promise<{ content: string; attempts: number }> {
     let lastError: unknown;
     let attempt = 0;
@@ -487,7 +612,8 @@ export class OpenRouterClient {
           candidate,
           messages,
           temperature,
-          maxTokens
+          maxTokens,
+          jsonMode
         );
         this.recordSuccess(candidate);
         return { content, attempts: attempt + 1 };
@@ -617,10 +743,11 @@ export class OpenRouterClient {
 
   async complete(
     messages: ChatMessage[],
-    opts?: { temperature?: number; maxTokens?: number }
+    opts?: { temperature?: number; maxTokens?: number; jsonMode?: boolean }
   ): Promise<string> {
     const temperature = opts?.temperature ?? 0.2;
     const maxTokens = opts?.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
+    const jsonMode = opts?.jsonMode ?? false;
 
     const ordered = this.getOrderedHealthyCandidates();
     if (ordered.length === 0) {
@@ -643,7 +770,8 @@ export class OpenRouterClient {
           messages,
           temperature,
           maxTokens,
-          hasNextGroqCandidate
+          hasNextGroqCandidate,
+          jsonMode
         );
         this.events.push({
           model: cand.model,
@@ -683,7 +811,7 @@ export class OpenRouterClient {
     const temperature = opts?.temperature ?? 0.1;
     const maxTokens = opts?.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
 
-    const instruction = `\n\nReturn ONLY JSON (a single raw JSON object, no markdown fences, no commentary, double-escape backslashes inside strings like LaTeX \\\\frac)${
+    const instruction = `\n\nReturn ONLY JSON (a single raw JSON object, no markdown fences, no commentary). Inside JSON strings, properly escape double quotes (\\"), backslashes (\\\\), brackets, and LaTeX expressions (such as \\\\frac, \\\\sqrt, \\\\alpha)${
       opts?.schemaHint ? ` matching:\n${opts.schemaHint}` : "."
     }`;
 
@@ -694,20 +822,28 @@ export class OpenRouterClient {
       augmented.unshift({ role: "system", content: instruction.trim() });
     }
 
-    let raw = await this.complete(augmented, { temperature, maxTokens });
+    const parseCandidateJson = (candidateStr: string): T => {
+      const parsed = JSON.parse(candidateStr);
+      if (Array.isArray(parsed)) {
+        const direct = schema.safeParse(parsed);
+        if (direct.success) return direct.data;
+        return schema.parse({ questions: parsed });
+      }
+      return schema.parse(parsed);
+    };
+
+    let raw = await this.complete(augmented, { temperature, maxTokens, jsonMode: true });
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= repairAttempts; attempt++) {
-      const cleaned = stripJsonFences(raw);
+      const cleaned = prepareJsonForParsing(raw);
       try {
-        const parsed = JSON.parse(cleaned);
-        return schema.parse(parsed);
+        return parseCandidateJson(cleaned);
       } catch (err) {
         // Fast local JSON syntax repair before spending another LLM call
         try {
-          const repairedStr = jsonrepair(cleaned);
-          const repairedObj = JSON.parse(repairedStr);
-          return schema.parse(repairedObj);
+          const repairedStr = prepareJsonForParsing(jsonrepair(cleaned));
+          return parseCandidateJson(repairedStr);
         } catch (localErr) {
           lastError = localErr ?? err;
         }
@@ -721,7 +857,7 @@ export class OpenRouterClient {
           {
             role: "system",
             content:
-              "You are a strict JSON repair tool. Return ONLY JSON matching the requested structure with no markdown fences, comments, or extra prose.",
+              'You are a strict JSON repair tool. Return ONLY JSON matching the requested structure with no markdown fences, comments, or extra prose. Inside JSON strings, properly escape double quotes (\\"), backslashes (\\\\), brackets, and LaTeX (such as \\\\frac).',
           },
           {
             role: "user",
@@ -730,7 +866,7 @@ export class OpenRouterClient {
             )}\n${opts?.schemaHint ? `\nExpected structure:\n${opts.schemaHint}\n` : ""}\nBroken output:\n${raw}`,
           },
         ];
-        raw = await this.complete(repairMessages, { temperature: 0.0, maxTokens });
+        raw = await this.complete(repairMessages, { temperature: 0.0, maxTokens, jsonMode: true });
       }
     }
 

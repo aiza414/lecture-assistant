@@ -1,9 +1,65 @@
+import { normalizeScriptPreference, type ScriptPreference } from "@lecture-assistant/shared";
+
 export function isMediaSourceKind(sourceKind: string): boolean {
   const norm = sourceKind.trim().toLowerCase();
   return norm === "audio" || norm === "video" || norm === "transcript";
 }
 
-export function buildNotesSystemPrompt(sourceKind: string): string {
+/**
+ * Deterministically detect document language:
+ * Urdu if strictly more than 30% of Unicode letters are Arabic-script; otherwise English.
+ */
+export function detectDocumentLanguage(text: string): "english" | "urdu" {
+  let totalLetters = 0;
+  let arabicLetters = 0;
+  for (const ch of text) {
+    if (/\p{L}/u.test(ch)) {
+      totalLetters++;
+      if (/\p{Script=Arabic}/u.test(ch)) {
+        arabicLetters++;
+      }
+    }
+  }
+  if (totalLetters === 0) return "english";
+  return arabicLetters / totalLetters > 0.3 ? "urdu" : "english";
+}
+
+/**
+ * Resolve output language mode:
+ * - Documents (PDF/DOCX/PPTX/TXT/pasted text/web pages): ignore scriptPreference, detect deterministically.
+ * - Audio/video/transcript: scriptPreference controls everything.
+ */
+export function resolveOutputLanguage(
+  sourceKind: string,
+  sourceText: string,
+  scriptPreference?: ScriptPreference
+): ScriptPreference {
+  if (!isMediaSourceKind(sourceKind)) {
+    return detectDocumentLanguage(sourceText);
+  }
+  return normalizeScriptPreference(scriptPreference);
+}
+
+const PRESERVE_SHARED_ELEMENTS =
+  "Always keep technical terms, code, formulas/LaTeX (`$...$` / `$$...$$`), proper names, numbers, units, `[unclear at ...]` markers, and Markdown tables unchanged in English letters / standard notation. Never invent content.";
+
+function buildOutputLanguageInstruction(
+  outputLanguage: ScriptPreference,
+  scopeLabel: string
+): string {
+  if (outputLanguage === "urdu") {
+    return `OUTPUT LANGUAGE — URDU SCRIPT: Write ${scopeLabel} in natural academic Urdu using Urdu/Arabic script (اردو). NEVER use Roman Urdu. ${PRESERVE_SHARED_ELEMENTS}`;
+  }
+  if (outputLanguage === "mixed") {
+    return `OUTPUT LANGUAGE — MIXED (URDU + ENGLISH): Follow the speaker's natural mix for ${scopeLabel}: write Urdu parts in Urdu/Arabic script (اردو) and keep English parts and all technical terms in English letters. NEVER use Roman Urdu. ${PRESERVE_SHARED_ELEMENTS}`;
+  }
+  return `OUTPUT LANGUAGE — ENGLISH ONLY: Write ${scopeLabel} strictly in clear academic English ONLY (never include Urdu/Arabic-script characters or Roman Urdu; translate any Urdu into clear English). ${PRESERVE_SHARED_ELEMENTS}`;
+}
+
+export function buildNotesSystemPrompt(
+  sourceKind: string,
+  outputLanguage: ScriptPreference = "english"
+): string {
   const isMedia = isMediaSourceKind(sourceKind);
   const locationRule = isMedia
     ? "Add a timestamp in parentheses `(hh:mm:ss)` to EVERY `##` and `###` section heading."
@@ -24,7 +80,7 @@ export function buildNotesSystemPrompt(sourceKind: string): string {
     `6. ${locationRule}`,
     "7. Use Markdown (`##` for major topics, `###` for subtopics), Markdown tables for comparisons, and LaTeX (`$...$` / `$$...$$`) for mathematical formulas.",
     `8. ${unclearRule}`,
-    "9. NOTES ARE ALWAYS IN ENGLISH ONLY: NEVER include Urdu/Arabic-script characters or Roman Urdu in the notes. Translate all Urdu sentences into clear academic English, keeping English technical terms as spoken.",
+    `9. ${buildOutputLanguageInstruction(outputLanguage, "all study notes, headings, bullets, and callouts")}`,
     "10. Do NOT invent facts outside the provided chunk. Keep technical terminology accurate even in Urdu-English code-mixed text.",
     "11. Do NOT create empty sections, noise sections, or sections for greetings/intro chatter.",
   ];
@@ -44,43 +100,74 @@ export function buildNotesSystemPrompt(sourceKind: string): string {
   return rules.join("\n");
 }
 
-export const GLOSSARY_SYSTEM_PROMPT = [
-  "Extract a Key-Terms Glossary strictly from the provided finished study notes.",
-  "Write all terms and definitions strictly in English ONLY (never include Urdu/Arabic-script characters; translate any Urdu into English).",
-  "Include ONLY terms the lecturer/author explicitly defined or emphasized in the notes.",
-  "Every definition must be supported strictly by the source notes (no outside knowledge) and avoid duplicates.",
-  "Use section-level locations (the section heading timestamp e.g. `00:01:30` or `Page 3` / `Slide 5` where the term is covered).",
-  "Return ONLY valid JSON matching `{ \"terms\": [{ \"term\": string, \"definition\": string, \"location\": string }] }`.",
-].join(" ");
+export function buildGlossarySystemPrompt(
+  outputLanguage: ScriptPreference = "english"
+): string {
+  return [
+    "Extract a Key-Terms Glossary strictly from the provided finished study notes.",
+    buildOutputLanguageInstruction(outputLanguage, "all glossary definitions (and non-technical Urdu terms when in Urdu/mixed mode)"),
+    "Include ONLY terms the lecturer/author explicitly defined or emphasized in the notes.",
+    "Every definition must be supported strictly by the source notes (no outside knowledge) and avoid duplicates.",
+    "Use section-level locations (the section heading timestamp e.g. `00:01:30` or `Page 3` / `Slide 5` where the term is covered).",
+    "Return ONLY valid JSON matching `{ \"terms\": [{ \"term\": string, \"definition\": string, \"location\": string }] }`.",
+  ].join(" ");
+}
 
-export const PRACTICE_QUESTIONS_SYSTEM_PROMPT = [
-  "Generate high-quality practice questions using ONLY lecture content explicitly present in the FINISHED STUDY NOTES (never use outside knowledge or invent facts).",
-  "Write every question, answer, explanation, and section citation strictly in English ONLY (never include Urdu/Arabic-script characters).",
-  "Include a balanced mix of question_type: 'recall', 'conceptual' (why/how), and 'application'.",
-  "Every question MUST cite the exact source_section heading and source_timestamp/location from the notes.",
-  "Return ONLY valid JSON with `{ \"questions\": [{ \"id\": number, \"question_type\": \"recall\"|\"conceptual\"|\"application\", \"prompt\": string, \"answer\": string, \"explanation\": string, \"difficulty\": \"easy\"|\"medium\"|\"hard\", \"source_section\": string, \"source_timestamp\": string }] }`.",
-].join(" ");
+export const GLOSSARY_SYSTEM_PROMPT = buildGlossarySystemPrompt("english");
 
-export const QUIZ_SYSTEM_PROMPT = [
-  "Generate an interactive gradable quiz strictly from the FINISHED STUDY NOTES.",
-  "Requirements:",
-  "1. Write the title, prompts, options, answers, and explanations strictly in English ONLY (never include Urdu/Arabic-script characters).",
-  "2. Mix question_type across 'recall', 'conceptual' (why/how), and 'application'.",
-  "3. Mix format across 'mcq' (4 distinct plausible options), 'true_false' (options=['True','False']), and 'short_answer' (options=null).",
-  "4. For 'mcq', correct_answer MUST match one of the 4 options verbatim.",
-  "5. Every question MUST include: id (1-based integer), question_type, format, prompt, options, correct_answer, explanation, difficulty ('easy'|'medium'|'hard'), source_section (matching a heading in the notes), and source_timestamp (e.g. '00:02:15' or 'Page 1').",
-  "6. Return ONLY valid JSON matching `{ \"title\": string, \"difficulty_filter\": string, \"topic_filter\": string|null, \"questions\": [...] }`.",
-].join(" ");
+export function buildPracticeQuestionsSystemPrompt(
+  outputLanguage: ScriptPreference = "english"
+): string {
+  return [
+    "Generate high-quality practice questions using ONLY lecture content explicitly present in the FINISHED STUDY NOTES (never use outside knowledge or invent facts).",
+    buildOutputLanguageInstruction(outputLanguage, "every question prompt, answer, and explanation"),
+    "Include a balanced mix of question_type: 'recall', 'conceptual' (why/how), and 'application'.",
+    "Every question MUST cite the exact source_section heading and source_timestamp/location from the notes verbatim.",
+    "Return ONLY valid JSON with `{ \"questions\": [{ \"id\": number, \"question_type\": \"recall\"|\"conceptual\"|\"application\", \"prompt\": string, \"answer\": string, \"explanation\": string, \"difficulty\": \"easy\"|\"medium\"|\"hard\", \"source_section\": string, \"source_timestamp\": string }] }`.",
+  ].join(" ");
+}
 
-export const VERIFY_BATCH_SYSTEM_PROMPT = [
-  "You are a strict fact-grounding auditor.",
-  "Compare the target generated section (notes, glossary, or quiz) against the ORIGINAL SOURCE TEXT.",
-  "Check definitions, numbers, dates, formulas, names, and answers.",
-  "Flag ONLY claims or answers that are fabricated, distorted, or unsupported by the source text.",
-  "Important: Glossary timestamps/locations are section-level (referring to the section heading timestamp or page/slide number); do NOT flag a glossary term just because its location is a section-level timestamp rather than an exact word-level timestamp.",
-  "Do NOT flag valid formatting, section headings, `[unclear at ...]` markers, or `[No speech ...]` markers.",
-  "Return ONLY valid JSON matching `{ \"grounded\": boolean, \"grounding_score\": number (0-1), \"checked_claims_count\": number, \"flagged_items\": [{ \"target\": \"notes\"|\"glossary\"|\"quiz\", \"location\": string, \"claim\": string, \"reason\": string }], \"summary\": string }`.",
-].join(" ");
+export const PRACTICE_QUESTIONS_SYSTEM_PROMPT = buildPracticeQuestionsSystemPrompt("english");
+
+export function buildQuizSystemPrompt(
+  outputLanguage: ScriptPreference = "english"
+): string {
+  return [
+    "Generate an interactive gradable quiz strictly from the FINISHED STUDY NOTES.",
+    "Requirements:",
+    `1. ${buildOutputLanguageInstruction(outputLanguage, "the title, prompts, MCQ options, short_answer answers, and explanations")}`,
+    "2. Mix question_type across 'recall', 'conceptual' (why/how), and 'application'.",
+    "3. Mix format across 'mcq' (4 distinct plausible options), 'true_false' (options=['True','False']), and 'short_answer' (options=null).",
+    "4. For 'mcq' and 'true_false', correct_answer MUST match one of the options verbatim.",
+    "5. Every question MUST include: id (1-based integer), question_type, format, prompt, options, correct_answer, explanation, difficulty ('easy'|'medium'|'hard'), source_section (matching a heading in the notes verbatim), and source_timestamp (e.g. '00:02:15' or 'Page 1').",
+    "6. Return ONLY valid JSON matching `{ \"title\": string, \"difficulty_filter\": string, \"topic_filter\": string|null, \"questions\": [...] }`.",
+  ].join(" ");
+}
+
+export const QUIZ_SYSTEM_PROMPT = buildQuizSystemPrompt("english");
+
+export function buildVerifyBatchSystemPrompt(outputLanguage?: ScriptPreference): string {
+  const lines = [
+    "You are a strict fact-grounding auditor.",
+    "Compare the target generated section (notes, glossary, or quiz) against the ORIGINAL SOURCE TEXT.",
+    "Check definitions, numbers, dates, formulas, names, and answers.",
+    "Judge MEANING and factual accuracy, NOT exact wording or language/script: faithful translations or cross-language renderings (e.g., Urdu source rendered in English, or English/code-mixed source rendered in Urdu script) with technical terms, code, formulas, names, numbers, and units preserved in English/standard notation are grounded and MUST NOT be flagged.",
+    "Flag ONLY claims or answers that are fabricated, distorted, or unsupported in meaning by the source text.",
+    "Important: Glossary timestamps/locations are section-level (referring to the section heading timestamp or page/slide number); do NOT flag a glossary term just because its location is a section-level timestamp rather than an exact word-level timestamp.",
+    "Do NOT flag valid formatting, section headings, `[unclear at ...]` markers, or `[No speech ...]` markers.",
+    "Return ONLY valid JSON matching `{ \"grounded\": boolean, \"grounding_score\": number (0-1), \"checked_claims_count\": number, \"flagged_items\": [{ \"target\": \"notes\"|\"glossary\"|\"quiz\", \"location\": string, \"claim\": string, \"reason\": string }], \"summary\": string }`.",
+  ];
+  if (outputLanguage) {
+    lines.splice(
+      4,
+      0,
+      `Expected target output language mode: ${outputLanguage}.`
+    );
+  }
+  return lines.join(" ");
+}
+
+export const VERIFY_BATCH_SYSTEM_PROMPT = buildVerifyBatchSystemPrompt();
 
 export const SEGMENT_CLASSIFICATION_SYSTEM_PROMPT = [
   "You are classifying timestamped lecture transcript segments.",
